@@ -107,59 +107,53 @@ export const ProfileOptionsEditor: React.FC<ProfileOptionsEditorProps> = ({
             </div>
           ) : (
             <div className="space-y-1.5">
-              <select
-                value={profile.conversion_age_days === null || profile.conversion_age_days === undefined ? 'global' : 'custom'}
-                onChange={(e) =>
-                  onChange({
-                    ...profile,
-                    conversion_age_days: e.target.value === 'global' ? null : (profile.conversion_age_days ?? globalAgeDays),
-                  })
-                }
-                className="input-field text-xs"
-              >
-                <option value="global">Same as Global Default ({globalAgeDays}d)</option>
-                <option value="custom">Custom Days (Override)</option>
-              </select>
-              {profile.conversion_age_days !== null && profile.conversion_age_days !== undefined && (
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap gap-1">
-                    {[
-                      { d: 180, label: '6m' },
-                      { d: 365, label: '1y' },
-                      { d: 730, label: '2y' },
-                    ].map((opt) => (
-                      <button
-                        key={opt.d}
-                        type="button"
-                        onClick={() => onChange({ ...profile, conversion_age_days: opt.d })}
-                        className={`px-2 py-0.5 rounded-lg border text-[11px] transition ${
-                          profile.conversion_age_days === opt.d
-                            ? 'bg-indigo-500/20 border-indigo-500/40 text-indigo-300'
-                            : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={0}
-                      value={profile.conversion_age_days}
-                      onChange={(e) =>
-                        onChange({
-                          ...profile,
-                          conversion_age_days: Math.max(0, Number(e.target.value)),
-                        })
-                      }
-                      className="input-field text-xs"
-                      placeholder="365"
-                    />
-                    <span className="text-[11px] text-slate-500 shrink-0">days</span>
-                  </div>
-                </div>
-              )}
+              <div className="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  onClick={() => onChange({ ...profile, conversion_age_days: null })}
+                  className={`px-2 py-1 rounded-lg border text-[11px] transition ${
+                    profile.conversion_age_days === null || profile.conversion_age_days === undefined
+                      ? 'bg-indigo-500/20 border-indigo-500/40 text-indigo-300'
+                      : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Global ({globalAgeDays}d)
+                </button>
+                {[
+                  { d: 180, label: '6m' },
+                  { d: 365, label: '1y' },
+                  { d: 730, label: '2y' },
+                ].map((opt) => (
+                  <button
+                    key={opt.d}
+                    type="button"
+                    onClick={() => onChange({ ...profile, conversion_age_days: opt.d })}
+                    className={`px-2 py-1 rounded-lg border text-[11px] transition ${
+                      profile.conversion_age_days === opt.d
+                        ? 'bg-indigo-500/20 border-indigo-500/40 text-indigo-300'
+                        : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0}
+                  value={effectiveConversionAge}
+                  onChange={(e) =>
+                    onChange({
+                      ...profile,
+                      conversion_age_days: Math.max(0, Number(e.target.value)),
+                    })
+                  }
+                  className="input-field text-xs"
+                  placeholder="365"
+                />
+                <span className="text-[11px] text-slate-500 shrink-0">days</span>
+              </div>
             </div>
           )}
           <p className="text-[10px] text-slate-500 mt-1">
