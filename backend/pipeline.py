@@ -328,7 +328,16 @@ class PipelineManager:
                         if not user:
                             raise RuntimeError(f"Immich user {item.get('user_id')} not found")
                         await self._process_internal_item(
-                            cfg, user, item, profile, dry_run, strip_live_only, job_id, worker, _load_state_cb
+                            cfg,
+                            user,
+                            item,
+                            profile,
+                            dry_run,
+                            strip_live_only,
+                            job_id,
+                            worker,
+                            _load_state_cb,
+                            _immich_queue_count if cfg.load_guard.check_immich_jobs else None,
                         )
                     else:
                         ext_cfg = ext_by_id.get(item.get("source_id", ""))
@@ -495,6 +504,7 @@ class PipelineManager:
         job_id: str,
         worker: WorkerState,
         load_cb: Any,
+        immich_queue_fn: Any = None,
     ) -> None:
         client = ImmichClient(user.server_url, user.api_key)
         asset_id = item["id"]
@@ -544,6 +554,9 @@ class PipelineManager:
                             raise RuntimeError(f"Motion Photo verification failed: {ver.reason}")
                         new_size = dst_local.stat().st_size
                         bytes_saved = max(0, orig_size - new_size)
+                        await self.load_guard.wait_if_overloaded(
+                            cfg.load_guard, self._stop_event, load_cb, immich_queue_fn=immich_queue_fn
+                        )
                         new_id = await self._upload_and_transfer_immich_asset(client, asset_id, dst_local, item)
                         await client.trash_assets([asset_id])
                         self.state.processed += 1
@@ -575,7 +588,9 @@ class PipelineManager:
             mov_id = item.get("live_photo_video_id", "")
             mov_size = int(item.get("live_photo_video_size") or 0)
             if not dry_run and mov_id:
-                await self.load_guard.wait_if_overloaded(cfg.load_guard, self._stop_event, load_cb)
+                await self.load_guard.wait_if_overloaded(
+                    cfg.load_guard, self._stop_event, load_cb, immich_queue_fn=immich_queue_fn
+                )
                 await client.strip_live_photo_companion(asset_id, mov_id)
             self.state.succeeded += 1
             self.state.bytes_saved += mov_size
@@ -737,7 +752,9 @@ class PipelineManager:
 
             worker.stage = "Load Check"
             await self.emit_state()
-            await self.load_guard.wait_if_overloaded(cfg.load_guard, self._stop_event, load_cb)
+            await self.load_guard.wait_if_overloaded(
+                cfg.load_guard, self._stop_event, load_cb, immich_queue_fn=immich_queue_fn
+            )
 
             worker.stage = "Upload/Write"
             await self.emit_state()
