@@ -17,6 +17,7 @@ from backend.config import (
     VideoConversionOptions,
     get_builtin_profiles,
     resolve_admin_immich_credentials,
+    resolve_conversion_age_days,
     video_already_has_target_suffix,
 )
 from backend.database import Database
@@ -300,3 +301,8 @@ def test_per_instance_profile_resolution() -> None:
     assert cfg.resolve_item_profile("external", {"source_id": "ext-2"}, fallback, use_instance_profiles=True).id == "4k_archival"
     assert cfg.resolve_item_profile("external", {"source_id": "ext-solo"}, fallback, use_instance_profiles=True).id == "universal_compatibility"
     assert cfg.resolve_item_profile("internal", {"user_id": "u1"}, fallback, use_instance_profiles=False).id == "immichslim_default"
+
+    assert resolve_conversion_age_days(365, fallback) == 365
+    custom_age_prof = fallback.model_copy(update={"conversion_age_days": 180})
+    assert resolve_conversion_age_days(365, custom_age_prof) == 180
+    assert resolve_conversion_age_days(365, custom_age_prof, override_days=90) == 90

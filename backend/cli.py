@@ -8,7 +8,7 @@ import copy
 import sys
 from typing import Any
 
-from backend.config import ConfigManager, ConversionProfile
+from backend.config import ConfigManager, ConversionProfile, resolve_conversion_age_days
 from backend.database import Database
 from backend.external_source import scan_external_candidates
 from backend.immich_client import ImmichClient, classify_internal_candidates
@@ -52,7 +52,6 @@ async def _run_cli(args: argparse.Namespace) -> int:
             return out
 
         profile = _prep_prof(fallback_profile)
-        age_days = cfg.performance.global_age_days if args.age_days is None else args.age_days
         dry_run = bool(args.dry_run)
 
         items: list[dict[str, Any]] = []
@@ -61,9 +60,10 @@ async def _run_cli(args: argparse.Namespace) -> int:
                 if args.source and args.source != u.id and args.source != u.name and args.source != inst.id and args.source != inst.name:
                     continue
                 eff_prof = _prep_prof(inst.get_effective_profile(cfg)) if use_inst_profiles else profile
+                eff_age = resolve_conversion_age_days(cfg.performance.global_age_days, eff_prof, args.age_days)
                 client = ImmichClient(u.server_url, u.api_key)
                 assets = await client.search_internal_assets()
-                items.extend(classify_internal_candidates(assets, u, age_days, eff_prof))
+                items.extend(classify_internal_candidates(assets, u, eff_age, eff_prof))
         elif args.mode == "external":
             for src in cfg.external_sources:
                 if not src.enabled:
@@ -71,10 +71,11 @@ async def _run_cli(args: argparse.Namespace) -> int:
                 if args.source and args.source != src.id and args.source != src.name:
                     continue
                 eff_prof = _prep_prof(src.get_effective_profile(cfg)) if use_inst_profiles else profile
+                eff_age = resolve_conversion_age_days(cfg.performance.global_age_days, eff_prof, args.age_days)
                 items.extend(
                     scan_external_candidates(
                         src,
-                        global_age_days=age_days,
+                        global_age_days=eff_age,
                         profile=eff_prof,
                         temp_dir=temp_mgr.temp_dir,
                     )

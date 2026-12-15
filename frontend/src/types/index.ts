@@ -58,6 +58,7 @@ export interface ConversionProfile {
   name: string;
   description: string;
   builtin: boolean;
+  conversion_age_days?: number | null;
   photo: PhotoOptions;
   video: VideoOptions;
   live_photo: LivePhotoOptions;

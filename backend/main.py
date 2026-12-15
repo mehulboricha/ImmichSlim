@@ -35,6 +35,7 @@ from backend.config import (
     mask_config,
     merge_masked_secrets,
     resolve_admin_immich_credentials,
+    resolve_conversion_age_days,
 )
 from backend.database import Database
 from backend.external_source import get_storage_backend, scan_external_candidates
@@ -592,7 +593,6 @@ async def scan_internal(
     cfg = rt.cfg_mgr.get()
     use_inst_prof = not profile_id or profile_id == "__instance__"
     explicit_prof = None if use_inst_prof else _apply_live_overrides(cfg.get_profile(profile_id), live_age_mode, live_custom_days)
-    age_days = cfg.performance.global_age_days if global_age_days is None else global_age_days
 
     all_candidates: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
@@ -602,6 +602,7 @@ async def scan_internal(
         if user_id != "all" and u.id != user_id:
             continue
         prof = explicit_prof or _apply_live_overrides(inst.get_effective_profile(cfg), live_age_mode, live_custom_days)
+        age_days = resolve_conversion_age_days(cfg.performance.global_age_days, prof, global_age_days)
         try:
             client = ImmichClient(u.server_url, u.api_key)
             raw_assets = await client.search_internal_assets()
@@ -694,7 +695,6 @@ def scan_external(
     cfg = rt.cfg_mgr.get()
     use_inst_prof = not profile_id or profile_id == "__instance__"
     explicit_prof = None if use_inst_prof else _apply_live_overrides(cfg.get_profile(profile_id), live_age_mode, live_custom_days)
-    age_days = cfg.performance.global_age_days if global_age_days is None else global_age_days
 
     candidates: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
@@ -705,6 +705,7 @@ def scan_external(
             continue
         base_prof = src.get_effective_profile(cfg)
         prof = explicit_prof or _apply_live_overrides(base_prof, live_age_mode, live_custom_days)
+        age_days = resolve_conversion_age_days(cfg.performance.global_age_days, prof, global_age_days)
         try:
             cands = scan_external_candidates(
                 src,

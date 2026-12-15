@@ -299,6 +299,7 @@ interface ScopedProfileSelectorProps {
   activeProfileId: string;
   profileOverride?: ConversionProfile | null;
   profiles: ConversionProfile[];
+  globalAgeDays: number;
   onChange: (nextProfileId: string, nextOverride: ConversionProfile | null) => void;
   onRequireLiveConfirm: (cb: () => void) => void;
 }
@@ -309,6 +310,7 @@ const ScopedProfileSelector: React.FC<ScopedProfileSelectorProps> = ({
   activeProfileId,
   profileOverride,
   profiles,
+  globalAgeDays,
   onChange,
   onRequireLiveConfirm,
 }) => {
@@ -388,6 +390,9 @@ const ScopedProfileSelector: React.FC<ScopedProfileSelectorProps> = ({
             HDR: {selectedBaseProf.video.hdr_mode === 'preserve_10bit' ? 'Preserve 10-bit' : 'Tone-map SDR'}
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
+            Conversion Age: {selectedBaseProf.conversion_age_days ?? globalAgeDays}d
+          </span>
+          <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
             Live Photos: {selectedBaseProf.live_photo.policy} ({selectedBaseProf.live_photo.age_mode})
           </span>
         </div>
@@ -395,6 +400,7 @@ const ScopedProfileSelector: React.FC<ScopedProfileSelectorProps> = ({
         <div className="rounded-xl bg-slate-900/50 border border-indigo-500/30 p-4">
           <ProfileOptionsEditor
             profile={profileOverride}
+            globalAgeDays={globalAgeDays}
             onChange={(nextProf) => onChange(activeProfileId || selectedBaseProf.id, nextProf)}
             onRequireLiveConfirm={onRequireLiveConfirm}
             defaultAdvancedOpen={true}
@@ -409,6 +415,7 @@ interface ExternalSourceCardProps {
   source: ExternalSourceConfig;
   instances: ImmichInstanceConfig[];
   profiles: ConversionProfile[];
+  globalAgeDays: number;
   hideInstanceSelector?: boolean;
   onChange: (next: ExternalSourceConfig) => void;
   onRequireLiveConfirm: (cb: () => void) => void;
@@ -419,6 +426,7 @@ const ExternalSourceCard: React.FC<ExternalSourceCardProps> = ({
   source: s,
   instances,
   profiles,
+  globalAgeDays,
   hideInstanceSelector = false,
   onChange,
   onRequireLiveConfirm,
@@ -679,6 +687,7 @@ const ExternalSourceCard: React.FC<ExternalSourceCardProps> = ({
           activeProfileId={s.active_profile_id || 'immichslim_default'}
           profileOverride={s.profile_override}
           profiles={profiles}
+          globalAgeDays={globalAgeDays}
           onChange={(pid, ov) => onChange({ ...s, active_profile_id: pid, profile_override: ov })}
           onRequireLiveConfirm={onRequireLiveConfirm}
         />
@@ -934,6 +943,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
             <ProfileOptionsEditor
               profile={profDraft}
+              globalAgeDays={draft.performance.global_age_days}
+              onGlobalAgeChange={(days) =>
+                setDraft({ ...draft, performance: { ...draft.performance, global_age_days: days } })
+              }
               onChange={(next) => setProfDraft(next)}
               onRequireLiveConfirm={onRequireLiveConfirm}
             />
@@ -1522,6 +1535,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                         activeProfileId={inst.active_profile_id || 'immichslim_default'}
                         profileOverride={inst.profile_override}
                         profiles={profiles}
+                        globalAgeDays={draft.performance.global_age_days}
                         onChange={(pid, ov) =>
                           updateActiveInstance({ ...inst, active_profile_id: pid, profile_override: ov })
                         }
@@ -1583,6 +1597,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                             source={s}
                             instances={draft.immich_instances}
                             profiles={profiles}
+                            globalAgeDays={draft.performance.global_age_days}
                             hideInstanceSelector={true}
                             onChange={(nextSrc) => {
                               const next = [...draft.external_sources];
@@ -1644,6 +1659,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               source={s}
               instances={draft.immich_instances}
               profiles={profiles}
+              globalAgeDays={draft.performance.global_age_days}
               onChange={(nextSrc) => {
                 const next = [...draft.external_sources];
                 next[idx] = nextSrc;

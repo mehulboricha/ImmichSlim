@@ -5,6 +5,8 @@ import type { ConversionProfile } from '../types';
 
 interface ProfileOptionsEditorProps {
   profile: ConversionProfile;
+  globalAgeDays?: number;
+  onGlobalAgeChange?: (days: number) => void;
   onChange: (next: ConversionProfile) => void;
   onRequireLiveConfirm: (cb: () => void) => void;
   defaultAdvancedOpen?: boolean;
@@ -12,6 +14,8 @@ interface ProfileOptionsEditorProps {
 
 export const ProfileOptionsEditor: React.FC<ProfileOptionsEditorProps> = ({
   profile,
+  globalAgeDays = 365,
+  onGlobalAgeChange,
   onChange,
   onRequireLiveConfirm,
   defaultAdvancedOpen = false,
@@ -19,6 +23,8 @@ export const ProfileOptionsEditor: React.FC<ProfileOptionsEditorProps> = ({
   const [advancedOpen, setAdvancedOpen] = useState(defaultAdvancedOpen);
   const [previewVideoName, setPreviewVideoName] = useState('IMG_1234_h265.mp4');
   const [previewPhotoName, setPreviewPhotoName] = useState('IMG_1234.heic');
+
+  const effectiveConversionAge = profile.conversion_age_days ?? globalAgeDays;
 
   useEffect(() => {
     api
@@ -60,8 +66,85 @@ export const ProfileOptionsEditor: React.FC<ProfileOptionsEditorProps> = ({
         </div>
       </div>
 
-      {/* Live Photo Policy & Age Override */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-800">
+      {/* Conversion Age & Live Photo Rules */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 pt-2 border-t border-slate-800">
+        <div>
+          <label className="text-xs text-slate-400 block mb-1">
+            Conversion Age Rule (Photos &amp; Videos)
+          </label>
+          {profile.builtin && onGlobalAgeChange ? (
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap gap-1">
+                {[
+                  { d: 180, label: '6m' },
+                  { d: 365, label: '1y (Default)' },
+                  { d: 730, label: '2y' },
+                ].map((opt) => (
+                  <button
+                    key={opt.d}
+                    type="button"
+                    onClick={() => onGlobalAgeChange(opt.d)}
+                    className={`px-2 py-1 rounded-lg border text-[11px] transition ${
+                      globalAgeDays === opt.d
+                        ? 'bg-indigo-500/20 border-indigo-500/40 text-indigo-300'
+                        : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0}
+                  value={globalAgeDays}
+                  onChange={(e) => onGlobalAgeChange(Math.max(0, Number(e.target.value)))}
+                  className="input-field text-xs"
+                />
+                <span className="text-[11px] text-slate-500 shrink-0">days</span>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <select
+                value={profile.conversion_age_days === null || profile.conversion_age_days === undefined ? 'global' : 'custom'}
+                onChange={(e) =>
+                  onChange({
+                    ...profile,
+                    conversion_age_days: e.target.value === 'global' ? null : (profile.conversion_age_days ?? globalAgeDays),
+                  })
+                }
+                className="input-field text-xs"
+              >
+                <option value="global">Same as Global Default ({globalAgeDays}d)</option>
+                <option value="custom">Custom Days (Override)</option>
+              </select>
+              {profile.conversion_age_days !== null && profile.conversion_age_days !== undefined && (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min={0}
+                    value={profile.conversion_age_days}
+                    onChange={(e) =>
+                      onChange({
+                        ...profile,
+                        conversion_age_days: Math.max(0, Number(e.target.value)),
+                      })
+                    }
+                    className="input-field text-xs"
+                    placeholder="365"
+                  />
+                  <span className="text-[11px] text-slate-500 shrink-0">days</span>
+                </div>
+              )}
+            </div>
+          )}
+          <p className="text-[10px] text-slate-500 mt-1">
+            Only convert media &ge; {effectiveConversionAge} days old
+          </p>
+        </div>
+
         <div>
           <label className="text-xs text-slate-400 block mb-1">iOS Live Photo Policy</label>
           <select
@@ -86,7 +169,7 @@ export const ProfileOptionsEditor: React.FC<ProfileOptionsEditorProps> = ({
             }
             className="input-field text-xs"
           >
-            <option value="same_as_global">Same as Global Age (Default)</option>
+            <option value="same_as_global">Same as Conversion Age ({effectiveConversionAge}d)</option>
             <option value="immediate">Strip Immediately (0 Days)</option>
             <option value="custom_days">Custom Days</option>
           </select>

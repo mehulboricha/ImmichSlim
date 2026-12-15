@@ -95,6 +95,7 @@ class ConversionProfile(BaseModel):
     name: str
     description: str = ""
     builtin: bool = False
+    conversion_age_days: int | None = Field(default=None, ge=0, le=36500)
     photo: PhotoConversionOptions = Field(default_factory=PhotoConversionOptions)
     video: VideoConversionOptions = Field(default_factory=VideoConversionOptions)
     live_photo: LivePhotoOptions = Field(default_factory=LivePhotoOptions)
@@ -499,6 +500,19 @@ class RootConfig(BaseModel):
             return inst.get_effective_profile(self) if inst is not None else fallback_profile
         ext = next((e for e in self.external_sources if e.id == item.get("source_id", "")), None)
         return ext.get_effective_profile(self) if ext is not None else fallback_profile
+
+
+def resolve_conversion_age_days(
+    global_age_days: int,
+    profile: ConversionProfile,
+    override_days: int | None = None,
+) -> int:
+    """Resolve effective photo/video conversion minimum age in days (default 365)."""
+    if override_days is not None:
+        return max(0, int(override_days))
+    if profile.conversion_age_days is not None:
+        return max(0, int(profile.conversion_age_days))
+    return max(0, int(global_age_days))
 
 
 def resolve_live_photo_age_days(global_age_days: int, live_opts: LivePhotoOptions) -> int:
