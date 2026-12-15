@@ -242,6 +242,7 @@ class SmbBackend:
             username=self.cfg.smb_username or None,
             password=self.cfg.smb_password or None,
             port=self.cfg.smb_port,
+            require_signing=False,
         )
         return smbclient
 
@@ -503,10 +504,10 @@ def list_smb_shares(
     from smbprotocol.session import Session
     from smbprotocol.tree import TreeConnect
 
-    conn = Connection(uuid.uuid4(), clean_host, port)
+    conn = Connection(uuid.uuid4(), clean_host, port, require_signing=False)
     conn.connect(timeout=10)
     try:
-        sess = Session(conn, username or None, password or None)
+        sess = Session(conn, username or None, password or None, require_encryption=False)
         sess.connect()
         try:
             tree = TreeConnect(sess, f"\\\\{clean_host}\\IPC$")
@@ -622,6 +623,7 @@ def browse_smb_directory(
         username=username or None,
         password=password or None,
         port=port,
+        require_signing=False,
     )
     parts = [clean_host, clean_share]
     if clean_rel:
