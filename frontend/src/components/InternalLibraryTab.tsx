@@ -145,71 +145,78 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
         </div>
       </div>
 
-      {/* Filters & Age Controls */}
+      {/* Instance First -> Then User -> Media Filter */}
       <div className="glass-card p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* Instance & User Filter Pills */}
-          <div className="flex items-center gap-2 flex-wrap">
-            {instances.length > 1 && (
-              <div className="flex items-center gap-1.5 flex-wrap pr-2 border-r border-slate-800">
-                <span className="text-xs text-slate-400">Instances:</span>
-                <button
-                  onClick={() => {
-                    setSelectedInstance('all');
-                    setSelectedUser('all');
-                  }}
-                  className={`px-2.5 py-1 rounded-full text-xs font-medium transition ${
-                    selectedInstance === 'all'
-                      ? 'bg-cyan-600 text-white'
-                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                  }`}
-                >
-                  All ({enabledInstances.length})
-                </button>
-                {instances.map((inst) => (
+          <div className="space-y-2.5 flex-1 min-w-[260px]">
+            {/* Step 1: Immich Instance Selection */}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-xs text-slate-400 font-medium mr-1">Instance:</span>
+              {instances.length === 0 ? (
+                <span className="text-xs text-amber-300">No Immich Instances configured in Settings</span>
+              ) : (
+                <>
                   <button
-                    key={inst.id}
                     onClick={() => {
-                      setSelectedInstance(inst.id);
+                      setSelectedInstance('all');
                       setSelectedUser('all');
                     }}
-                    className={`px-2.5 py-1 rounded-full text-xs font-medium transition ${
-                      selectedInstance === inst.id
+                    className={`px-3 py-1 rounded-full text-xs font-medium transition ${
+                      selectedInstance === 'all'
                         ? 'bg-cyan-600 text-white'
                         : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
                     }`}
                   >
-                    {inst.name}
+                    All Instances ({enabledInstances.length})
                   </button>
-                ))}
-              </div>
-            )}
+                  {instances.map((inst) => (
+                    <button
+                      key={inst.id}
+                      onClick={() => {
+                        setSelectedInstance(inst.id);
+                        setSelectedUser('all');
+                      }}
+                      className={`px-3 py-1 rounded-full text-xs font-medium transition ${
+                        selectedInstance === inst.id
+                          ? 'bg-cyan-600 text-white'
+                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      {inst.name}
+                    </button>
+                  ))}
+                </>
+              )}
+            </div>
 
-            <span className="text-xs text-slate-400 mr-1">Users:</span>
-            <button
-              onClick={() => setSelectedUser('all')}
-              className={`px-3 py-1 rounded-full text-xs font-medium transition ${
-                selectedUser === 'all'
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-              }`}
-            >
-              All Users ({visibleUsers.filter((u) => u.enabled && u.instance_enabled).length})
-            </button>
-            {visibleUsers.map((u) => (
+            {/* Step 2: User Selection (scoped to selected Instance) */}
+            <div className="flex items-center gap-1.5 flex-wrap pt-2 border-t border-slate-800/70">
+              <span className="text-xs text-slate-400 font-medium mr-1">User:</span>
               <button
-                key={u.id}
-                onClick={() => setSelectedUser(u.id)}
+                onClick={() => setSelectedUser('all')}
                 className={`px-3 py-1 rounded-full text-xs font-medium transition ${
-                  selectedUser === u.id
+                  selectedUser === 'all'
                     ? 'bg-indigo-600 text-white'
                     : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
                 }`}
               >
-                {instances.length > 1 && selectedInstance === 'all' ? `${u.instance_name} · ` : ''}
-                {u.name}
+                All Users ({visibleUsers.filter((u) => u.enabled && u.instance_enabled).length})
               </button>
-            ))}
+              {visibleUsers.map((u) => (
+                <button
+                  key={u.id}
+                  onClick={() => setSelectedUser(u.id)}
+                  className={`px-3 py-1 rounded-full text-xs font-medium transition ${
+                    selectedUser === u.id
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {instances.length > 1 && selectedInstance === 'all' ? `${u.instance_name} · ` : ''}
+                  {u.name}
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* Media Type Filter */}
