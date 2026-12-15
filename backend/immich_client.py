@@ -133,6 +133,7 @@ class ImmichClient:
             return resp.json()
 
     async def download_original(self, asset_id: str, dst_path: Path) -> int:
+        part_path = dst_path.with_name(f".{dst_path.name}.part")
         async with httpx.AsyncClient(timeout=300.0) as client:
             async with client.stream(
                 "GET",
@@ -141,10 +142,14 @@ class ImmichClient:
             ) as resp:
                 resp.raise_for_status()
                 total = 0
-                with dst_path.open("wb") as fh:
+                with part_path.open("wb") as fh:
                     async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
                         fh.write(chunk)
                         total += len(chunk)
+                if total == 0:
+                    part_path.unlink(missing_ok=True)
+                    raise OSError(f"Downloaded 0 bytes for Immich asset {asset_id}")
+                part_path.replace(dst_path)
                 return total
 
     async def fetch_thumbnail(self, asset_id: str) -> tuple[bytes, str]:

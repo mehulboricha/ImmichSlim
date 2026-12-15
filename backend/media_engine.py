@@ -257,29 +257,42 @@ class ExifToolRunner:
         return self._proc
 
     def execute(self, args: list[str]) -> str:
-        """Execute an exiftool command through the persistent -stay_open process."""
+        """Execute an exiftool command through the persistent -stay_open process (with 1 auto-respawn)."""
         with self._lock:
-            proc = self._ensure_proc()
-            assert proc.stdin is not None and proc.stdout is not None
-            self._sentinel_counter += 1
-            sentinel = f"{{ready{self._sentinel_counter}}}"
-            payload_lines = [*args, f"-execute{self._sentinel_counter}"]
-            payload = ("\n".join(payload_lines) + "\n").encode("utf-8")
-            proc.stdin.write(payload)
-            proc.stdin.flush()
-
-            out_chunks: list[bytes] = []
-            sentinel_bytes = sentinel.encode("utf-8")
-            while True:
-                line = proc.stdout.readline()
-                if not line:
-                    # Process terminated unexpectedly; reset and fall back once
+            for attempt in range(2):
+                proc = self._ensure_proc()
+                assert proc.stdin is not None and proc.stdout is not None
+                self._sentinel_counter += 1
+                sentinel = f"{{ready{self._sentinel_counter}}}"
+                payload_lines = [*args, f"-execute{self._sentinel_counter}"]
+                payload = ("\n".join(payload_lines) + "\n").encode("utf-8")
+                try:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                except OSError:
                     self._proc = None
+                    if attempt == 0:
+                        continue
+                    raise
+
+                out_chunks: list[bytes] = []
+                sentinel_bytes = sentinel.encode("utf-8")
+                exited = False
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        self._proc = None
+                        exited = True
+                        break
+                    if sentinel_bytes in line:
+                        break
+                    out_chunks.append(line)
+                if exited:
+                    if attempt == 0:
+                        continue
                     raise RuntimeError("exiftool -stay_open process exited unexpectedly")
-                if sentinel_bytes in line:
-                    break
-                out_chunks.append(line)
-            return b"".join(out_chunks).decode("utf-8", errors="replace")
+                return b"".join(out_chunks).decode("utf-8", errors="replace")
+            raise RuntimeError("exiftool execution failed")
 
     def shutdown(self) -> None:
         with self._lock:
@@ -326,7 +339,9 @@ class ExifToolRunner:
             "-overwrite_original",
             str(converted),
         ]
-        self.execute(args)
+        out = self.execute(args)
+        if "0 image files updated" in out and "1 image files updated" not in out:
+            raise RuntimeError(f"ExifTool failed to copy metadata to {converted.name}: {out.strip()}")
         if reset_orientation:
             self.execute(["-Orientation=1", "-n", "-overwrite_original", str(converted)])
 
@@ -430,9 +445,23 @@ def verify_converted_media(
     exiftool: ExifToolRunner | None = None,
     orig_probe: MediaProbe | None = None,
 ) -> VerificationResult:
-    """Verify converted file integrity, creation timestamp, GPS coordinates, and video duration."""
+    """Verify converted file pixel/stream integrity, creation timestamp (+timezone), GPS, and duration."""
     if not converted_path.exists() or converted_path.stat().st_size == 0:
         return VerificationResult(ok=False, reason="Converted file is missing or empty")
+
+    # 0. Structural / decode verification
+    if media_type == "photo":
+        try:
+            import pillow_heif
+            from PIL import Image
+
+            pillow_heif.register_heif_opener()
+            with Image.open(converted_path) as im:
+                im.load()
+                if im.width <= 0 or im.height <= 0:
+                    return VerificationResult(ok=False, reason="Converted photo has invalid dimensions")
+        except Exception as exc:
+            return VerificationResult(ok=False, reason=f"Converted photo failed pixel decode: {exc}")
 
     et = exiftool or get_exiftool()
     orig_meta = et.read_metadata(original_path)
@@ -440,14 +469,19 @@ def verify_converted_media(
 
     checks: dict[str, Any] = {}
 
-    # 1. Creation Date check
+    # 1. Creation Date & Timezone check
     orig_dt_str, _ = extract_creation_datetime(orig_meta)
     new_dt_str, _ = extract_creation_datetime(new_meta)
     if orig_dt_str:
         orig_dt = _parse_exif_dt(orig_dt_str)
         new_dt = _parse_exif_dt(new_dt_str)
         if orig_dt and new_dt:
-            # Compare wall-clock or UTC timestamps
+            if orig_dt.tzinfo is not None and new_dt.tzinfo is None:
+                return VerificationResult(
+                    ok=False,
+                    reason=f"Timezone offset lost during conversion: original='{orig_dt_str}' vs converted='{new_dt_str}'",
+                    checks=checks,
+                )
             if orig_dt.tzinfo and new_dt.tzinfo:
                 diff = abs((orig_dt - new_dt).total_seconds())
             else:
@@ -480,10 +514,12 @@ def verify_converted_media(
             )
         checks["gps_preserved"] = True
 
-    # 3. Video duration check
+    # 3. Video stream & duration check
     if media_type == "video":
         op = orig_probe or probe_media(original_path)
         np = probe_media(converted_path)
+        if np.width <= 0 or np.height <= 0 or not np.codec_name:
+            return VerificationResult(ok=False, reason="Converted video has invalid or missing video stream", checks=checks)
         if op.duration_sec > 0:
             dur_diff = abs(op.duration_sec - np.duration_sec)
             tolerance = max(1.5, op.duration_sec * 0.02)

@@ -15,6 +15,12 @@ All notable changes to **ImmichSlim** are documented in this file.
 - **Immich Server Job-Queue Guard (`backend/load_guard.py`):** Optional `GET /api/jobs` queue depth check alongside HTTP/SSH host load polling.
 - **Rich Dry-Run Simulation Report (`backend/database.py`, `ProcessingStudioTab.tsx`):** Category breakdown (Photos, SDR Videos, 10-bit HDR Videos, iOS Live, Android Motion, Skipped/Failed) and estimated wall-clock runtime using historical `avg_encoding_fps`.
 
+### Security & Data-Safety Hardening
+- **Atomic Writes & No-Overwrite Guard (`backend/external_source.py`, `backend/pipeline.py`):** External writes go through `.immichslim_part` + size verification + `os.replace`/`smbclient.replace`, refuse to clobber existing output files, append timestamps on `_ImmichSlim_Trash` collisions, and automatically roll back same-path moves on write failure.
+- **Remote Immich Upload Verification (`backend/pipeline.py`, `backend/immich_client.py`):** Verifies `new_id != asset_id` and `GET /api/assets/{new_id}` before trashing the original, and downloads originals via `.part` temp files.
+- **Outer JPEG Marker Walker (`backend/motion_photo.py`):** Walks outer JPEG segments past APP1 EXIF thumbnails so embedded thumbnail EOIs never cause premature truncation.
+- **Strict Pixel & Timezone Verification (`backend/media_engine.py`):** Full `Image.load()` pixel verification for photos, video stream verification, ExifTool `-stay_open` auto-respawn + error checks, and timezone-preservation enforcement.
+
 ## [1.0.0] - 2026-12-16
 
 ### Added

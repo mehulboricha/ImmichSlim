@@ -73,8 +73,9 @@ ImmichSlim/
 │   ├── test_live_photo_rules.py
 │   ├── test_metadata_and_verification.py
 │   ├── test_load_guard.py
-│   └── test_api_and_config.py
-│   └── test_v110_features.py
+│   ├── test_api_and_config.py
+│   ├── test_v110_features.py
+│   └── test_data_safety_guardrails.py
 ├── .gitignore, LICENSE (MIT), README.md, CONTRIBUTING.md, CHANGELOG.md, config.example.yaml, pyproject.toml, requirements.txt
 └── REBUILD_PROMPT.md
 ```
@@ -116,7 +117,11 @@ ImmichSlim/
   `-TagsFromFile <original> -All:All -Keys:All -QuickTime:CreateDate -QuickTime:ModifyDate -QuickTime:CreationDate -Keys:GPSCoordinates -UserData:GPSCoordinates -GPSLatitude -GPSLongitude -Make -Model -overwrite_original`.
 - Resets `Orientation=1` if Pillow transposed pixels.
 - `verify_converted_media` checks file size > 0, creation date/timezone match (`QuickTime:CreationDate` prioritized), GPS coordinates match, and video duration match before upload/write.
-- **Space-Savings Guardrail:** Minimum savings threshold (default `10.0%`); if savings < threshold, discard output, log `skipped`, and leave original untouched.
+- **Data-Loss Prevention Guardrails:**
+  - `verify_converted_media` performs full pixel decode (`Image.load()`) for photos, stream & duration verification for videos, and rejects any conversion that drops timezone offsets (`QuickTime:CreationDate`).
+  - Internal Mode verifies `new_id != asset_id` and `GET /api/assets/{new_id}` (`not isTrashed`) BEFORE calling `DELETE /api/assets` (`force: false`).
+  - External Mode writes atomically via `.immichslim_part` + size verification, refuses to clobber an already-existing output file, uses collision-safe timestamped backups in `_ImmichSlim_Trash`, and rolls back same-path moves on write failure.
+  - Android Motion Photo parser walks outer JPEG markers (`_find_outer_jpeg_eoi`) so embedded EXIF thumbnails can never cause false-positive truncation.
 
 ---
 

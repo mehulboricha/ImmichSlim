@@ -495,19 +495,25 @@ class PipelineManager:
                             is_favorite=bool(item.get("is_favorite")),
                         )
                         new_id = uploaded.get("id", "")
+                        if not new_id or new_id == asset_id:
+                            raise RuntimeError(
+                                f"Immich upload did not return a distinct new asset ID (got '{new_id}') — original preserved"
+                            )
+                        remote_new = await client.get_asset(new_id)
+                        if remote_new.get("id") != new_id or remote_new.get("isTrashed"):
+                            raise RuntimeError(f"Uploaded asset {new_id} failed remote verification — original preserved")
                         for alb in albums:
-                            if alb.get("id") and new_id:
+                            if alb.get("id"):
                                 await client.add_asset_to_album(alb["id"], new_id)
-                        if new_id:
-                            upd: dict[str, Any] = {}
-                            if item.get("description"):
-                                upd["description"] = item["description"]
-                            if item.get("is_archived"):
-                                upd["visibility"] = "archive"
-                            if item.get("rating") is not None:
-                                upd["rating"] = item["rating"]
-                            if upd:
-                                await client.update_asset(new_id, upd)
+                        upd: dict[str, Any] = {}
+                        if item.get("description"):
+                            upd["description"] = item["description"]
+                        if item.get("is_archived"):
+                            upd["visibility"] = "archive"
+                        if item.get("rating") is not None:
+                            upd["rating"] = item["rating"]
+                        if upd:
+                            await client.update_asset(new_id, upd)
                         await client.trash_assets([asset_id])
                         self.state.processed += 1
                         self.state.succeeded += 1
@@ -565,6 +571,8 @@ class PipelineManager:
             if strip_live_only or not item.get("eligible_convert"):
                 self.state.processed += 1
                 return
+            # Sequential photo/video conversion follows: do not double-count succeeded
+            self.state.succeeded -= 1
 
         if strip_live_only or not item.get("eligible_convert"):
             self.state.processed += 1
@@ -710,8 +718,16 @@ class PipelineManager:
                 is_favorite=bool(item.get("is_favorite")),
             )
             new_id = uploaded.get("id", "")
+            if not new_id or new_id == asset_id:
+                raise RuntimeError(
+                    f"Immich upload did not return a distinct new asset ID (got '{new_id}') — original preserved"
+                )
+            remote_new = await client.get_asset(new_id)
+            if remote_new.get("id") != new_id or remote_new.get("isTrashed"):
+                raise RuntimeError(f"Uploaded replacement {new_id} failed remote verification — original preserved")
+
             for alb in albums:
-                if alb.get("id") and new_id:
+                if alb.get("id"):
                     await client.add_asset_to_album(alb["id"], new_id)
             update_payload: dict[str, Any] = {}
             if item.get("description"):
@@ -720,7 +736,7 @@ class PipelineManager:
                 update_payload["visibility"] = "archive"
             if item.get("rating") is not None:
                 update_payload["rating"] = item["rating"]
-            if update_payload and new_id:
+            if update_payload:
                 await client.update_asset(new_id, update_payload)
 
             if item.get("stack_id") and new_id:
@@ -823,9 +839,18 @@ class PipelineManager:
                         raise RuntimeError(f"Motion Photo verification failed: {ver.reason}")
                     new_size = dst_local.stat().st_size
                     bytes_saved = max(0, orig_size - new_size)
+                    moved_trash_rel = ""
                     if ext_cfg.trash_mode != "direct_delete":
-                        await loop.run_in_executor(None, backend.move_to_mirror_trash, rel_path)
-                    await loop.run_in_executor(None, backend.write_from_temp, dst_local, rel_path)
+                        moved_trash_rel = await loop.run_in_executor(None, backend.move_to_mirror_trash, rel_path)
+                    try:
+                        await loop.run_in_executor(None, backend.write_from_temp, dst_local, rel_path)
+                    except Exception:
+                        if moved_trash_rel:
+                            try:
+                                await loop.run_in_executor(None, backend.restore_from_mirror_trash, moved_trash_rel)
+                            except Exception:
+                                pass
+                        raise
                     self.state.processed += 1
                     self.state.succeeded += 1
                     self.state.bytes_saved += bytes_saved
@@ -1016,7 +1041,20 @@ class PipelineManager:
 
             worker.stage = "Upload/Write"
             await self.emit_state()
-            await loop.run_in_executor(None, backend.write_from_temp, dst_local, out_rel)
+            if out_rel != rel_path and await loop.run_in_executor(None, backend.exists, out_rel):
+                raise FileExistsError(f"Destination already exists ({out_rel}) — refusing to overwrite; original preserved")
+            moved_same_path_trash = ""
+            if out_rel == rel_path and ext_cfg.trash_mode != "direct_delete":
+                moved_same_path_trash = await loop.run_in_executor(None, backend.move_to_mirror_trash, rel_path)
+            try:
+                await loop.run_in_executor(None, backend.write_from_temp, dst_local, out_rel)
+            except Exception:
+                if moved_same_path_trash:
+                    try:
+                        await loop.run_in_executor(None, backend.restore_from_mirror_trash, moved_same_path_trash)
+                    except Exception:
+                        pass
+                raise
 
             worker.stage = "Safe Trash"
             await self.emit_state()
@@ -1124,8 +1162,9 @@ class PipelineManager:
                 try:
                     orig_rel = rec.get("original_path", "")
                     new_rel = rec.get("new_path", "")
-                    if new_rel and new_rel not in ("(deleted)", orig_rel) and not new_rel.startswith("_ImmichSlim_Trash"):
-                        backend.move_to_mirror_trash(new_rel, trash_folder="_ImmichSlim_Trash/_Undo_Converted")
+                    if new_rel and new_rel not in ("(deleted)",) and not new_rel.startswith("_ImmichSlim_Trash"):
+                        if backend.exists(new_rel):
+                            backend.move_to_mirror_trash(new_rel, trash_folder="_ImmichSlim_Trash/_Undo_Converted")
                     if orig_rel:
                         backend.restore_from_mirror_trash(orig_rel)
                     restored_count += 1

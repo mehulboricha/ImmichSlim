@@ -38,6 +38,8 @@ class Database:
             cur = self._conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL;")
             cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA busy_timeout=10000;")
+            cur.execute("PRAGMA foreign_keys=ON;")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS jobs (

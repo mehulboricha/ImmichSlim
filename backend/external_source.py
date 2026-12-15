@@ -41,6 +41,7 @@ class StorageBackend(Protocol):
     def walk_files(self, exclusions: list[str]) -> list[RemoteFileEntry]: ...
     def copy_to_temp(self, rel_path: str, local_dst: Path) -> None: ...
     def write_from_temp(self, local_src: Path, rel_path: str) -> None: ...
+    def exists(self, rel_path: str) -> bool: ...
     def move_to_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str: ...
     def restore_from_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str: ...
     def list_mirror_trash(self, trash_folder: str = "_ImmichSlim_Trash") -> list[dict[str, Any]]: ...
@@ -126,6 +127,9 @@ class VolumeBackend:
                     continue
         return files
 
+    def exists(self, rel_path: str) -> bool:
+        return self._resolve_rel(rel_path).exists()
+
     def copy_to_temp(self, rel_path: str, local_dst: Path) -> None:
         src = self._resolve_rel(rel_path)
         shutil.copy2(src, local_dst)
@@ -133,12 +137,25 @@ class VolumeBackend:
     def write_from_temp(self, local_src: Path, rel_path: str) -> None:
         dst = self._resolve_rel(rel_path)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(local_src, dst)
+        expected_size = local_src.stat().st_size
+        part = dst.with_name(f".{dst.name}.immichslim_part")
+        try:
+            shutil.copy2(local_src, part)
+            if not part.exists() or part.stat().st_size != expected_size:
+                raise OSError(f"Size mismatch writing {rel_path}: expected {expected_size}")
+            os.replace(str(part), str(dst))
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
 
     def move_to_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str:
         src = self._resolve_rel(rel_path)
         trash_rel = str(Path(trash_folder) / rel_path)
         dst = self._resolve_rel(trash_rel)
+        if dst.exists():
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+            dst = dst.with_name(f"{dst.stem}.{stamp}{dst.suffix}")
+            trash_rel = str(dst.relative_to(self.root))
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dst))
         return trash_rel
@@ -147,6 +164,8 @@ class VolumeBackend:
         clean_rel = rel_path[len(trash_folder) + 1 :] if rel_path.startswith(f"{trash_folder}/") else rel_path
         src = self._resolve_rel(str(Path(trash_folder) / clean_rel))
         dst = self._resolve_rel(clean_rel)
+        if dst.exists():
+            raise FileExistsError(f"Restore destination already exists: {clean_rel}")
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dst))
         return clean_rel
@@ -272,6 +291,14 @@ class SmbBackend:
         _walk("")
         return files
 
+    def exists(self, rel_path: str) -> bool:
+        smbclient = self._register()
+        try:
+            smbclient.stat(self._unc(rel_path))
+            return True
+        except Exception:
+            return False
+
     def copy_to_temp(self, rel_path: str, local_dst: Path) -> None:
         smbclient = self._register()
         with smbclient.open_file(self._unc(rel_path), mode="rb") as src_f, local_dst.open("wb") as dst_f:
@@ -280,14 +307,35 @@ class SmbBackend:
     def write_from_temp(self, local_src: Path, rel_path: str) -> None:
         smbclient = self._register()
         parent = posixpath.dirname(rel_path)
+        base = posixpath.basename(rel_path)
         if parent:
             smbclient.makedirs(self._unc(parent), exist_ok=True)
-        with local_src.open("rb") as src_f, smbclient.open_file(self._unc(rel_path), mode="wb") as dst_f:
-            shutil.copyfileobj(src_f, dst_f, length=1024 * 256)
+        part_rel = posixpath.join(parent, f".{base}.immichslim_part") if parent else f".{base}.immichslim_part"
+        expected_size = local_src.stat().st_size
+        try:
+            with local_src.open("rb") as src_f, smbclient.open_file(self._unc(part_rel), mode="wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f, length=1024 * 256)
+            st = smbclient.stat(self._unc(part_rel))
+            if st.st_size != expected_size:
+                raise OSError(f"SMB size mismatch writing {rel_path}: {st.st_size} != {expected_size}")
+            smbclient.replace(self._unc(part_rel), self._unc(rel_path))
+        except Exception:
+            try:
+                smbclient.remove(self._unc(part_rel))
+            except Exception:
+                pass
+            raise
 
     def move_to_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str:
         smbclient = self._register()
         trash_rel = posixpath.join(trash_folder, rel_path)
+        try:
+            smbclient.stat(self._unc(trash_rel))
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+            p = Path(trash_rel)
+            trash_rel = posixpath.join(str(p.parent), f"{p.stem}.{stamp}{p.suffix}")
+        except Exception:
+            pass
         parent = posixpath.dirname(trash_rel)
         if parent:
             smbclient.makedirs(self._unc(parent), exist_ok=True)
@@ -297,6 +345,8 @@ class SmbBackend:
     def restore_from_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str:
         smbclient = self._register()
         clean_rel = rel_path[len(trash_folder) + 1 :] if rel_path.startswith(f"{trash_folder}/") else rel_path
+        if self.exists(clean_rel):
+            raise FileExistsError(f"Restore destination already exists: {clean_rel}")
         trash_rel = posixpath.join(trash_folder, clean_rel)
         parent = posixpath.dirname(clean_rel)
         if parent:
