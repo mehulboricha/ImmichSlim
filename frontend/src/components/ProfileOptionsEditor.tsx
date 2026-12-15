@@ -67,7 +67,11 @@ export const ProfileOptionsEditor: React.FC<ProfileOptionsEditorProps> = ({
       </div>
 
       {/* Conversion Age & Live Photo Rules */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 pt-2 border-t border-slate-800">
+      <div
+        className={`grid grid-cols-1 md:grid-cols-2 ${
+          profile.live_photo.policy !== 'keep' ? 'lg:grid-cols-4' : 'lg:grid-cols-2'
+        } gap-4 pt-2 border-t border-slate-800`}
+      >
         <div>
           <label className="text-xs text-slate-400 block mb-1">
             Conversion Age Rule (Photos &amp; Videos)
@@ -173,80 +177,84 @@ export const ProfileOptionsEditor: React.FC<ProfileOptionsEditorProps> = ({
             <option value="compress_mov">Compress Live Photo .MOV</option>
           </select>
         </div>
-        <div>
-          <label className="text-xs text-slate-400 block mb-1">Live Photo Age Rule</label>
-          <select
-            value={profile.live_photo.age_mode}
-            onChange={(e) =>
-              onChange({
-                ...profile,
-                live_photo: { ...profile.live_photo, age_mode: e.target.value as any },
-              })
-            }
-            className="input-field text-xs"
-          >
-            <option value="same_as_global">Same as Conversion Age ({effectiveConversionAge}d)</option>
-            <option value="immediate">Strip Immediately (0 Days)</option>
-            <option value="custom_days">Custom Days</option>
-          </select>
-          {profile.live_photo.age_mode === 'custom_days' && (
-            <input
-              type="number"
-              min={0}
-              value={profile.live_photo.custom_age_days}
-              onChange={(e) =>
-                onChange({
-                  ...profile,
-                  live_photo: { ...profile.live_photo, custom_age_days: Number(e.target.value) },
-                })
-              }
-              className="input-field text-xs mt-2"
-              placeholder="Custom days (e.g. 30)"
-            />
-          )}
-        </div>
-        <div>
-          <label className="text-xs text-slate-400 block mb-1">
-            External Live .MOV Max Duration:{' '}
-            <strong>{profile.live_photo.external_max_duration_sec.toFixed(1)}s</strong>
-          </label>
-          <input
-            type="range"
-            min={2}
-            max={15}
-            step={0.5}
-            value={profile.live_photo.external_max_duration_sec}
-            onChange={(e) =>
-              onChange({
-                ...profile,
-                live_photo: {
-                  ...profile.live_photo,
-                  external_max_duration_sec: Number(e.target.value),
-                },
-              })
-            }
-            className="w-full accent-amber-500 mt-2"
-          />
-          <p className="text-[10px] text-slate-500">
-            Double-safety ffprobe limit (2.0s – 15.0s, default 5.0s)
-          </p>
-          <label className="flex items-center gap-2 text-xs text-slate-300 mt-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={profile.live_photo.include_android_motion_photos}
-              onChange={(e) =>
-                onChange({
-                  ...profile,
-                  live_photo: {
-                    ...profile.live_photo,
-                    include_android_motion_photos: e.target.checked,
-                  },
-                })
-              }
-            />
-            Also strip Android Motion Photos (.MP.jpg)
-          </label>
-        </div>
+        {profile.live_photo.policy !== 'keep' && (
+          <>
+            <div>
+              <label className="text-xs text-slate-400 block mb-1">Live Photo Age Rule</label>
+              <select
+                value={profile.live_photo.age_mode}
+                onChange={(e) =>
+                  onChange({
+                    ...profile,
+                    live_photo: { ...profile.live_photo, age_mode: e.target.value as any },
+                  })
+                }
+                className="input-field text-xs"
+              >
+                <option value="same_as_global">Same as Conversion Age ({effectiveConversionAge}d)</option>
+                <option value="immediate">Strip Immediately (0 Days)</option>
+                <option value="custom_days">Custom Days</option>
+              </select>
+              {profile.live_photo.age_mode === 'custom_days' && (
+                <input
+                  type="number"
+                  min={0}
+                  value={profile.live_photo.custom_age_days}
+                  onChange={(e) =>
+                    onChange({
+                      ...profile,
+                      live_photo: { ...profile.live_photo, custom_age_days: Number(e.target.value) },
+                    })
+                  }
+                  className="input-field text-xs mt-2"
+                  placeholder="Custom days (e.g. 30)"
+                />
+              )}
+            </div>
+            <div>
+              <label className="text-xs text-slate-400 block mb-1">
+                External Live .MOV Max Duration:{' '}
+                <strong>{profile.live_photo.external_max_duration_sec.toFixed(1)}s</strong>
+              </label>
+              <input
+                type="range"
+                min={2}
+                max={15}
+                step={0.5}
+                value={profile.live_photo.external_max_duration_sec}
+                onChange={(e) =>
+                  onChange({
+                    ...profile,
+                    live_photo: {
+                      ...profile.live_photo,
+                      external_max_duration_sec: Number(e.target.value),
+                    },
+                  })
+                }
+                className="w-full accent-amber-500 mt-2"
+              />
+              <p className="text-[10px] text-slate-500">
+                Double-safety ffprobe limit (2.0s – 15.0s, default 5.0s)
+              </p>
+              <label className="flex items-center gap-2 text-xs text-slate-300 mt-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={profile.live_photo.include_android_motion_photos}
+                  onChange={(e) =>
+                    onChange({
+                      ...profile,
+                      live_photo: {
+                        ...profile.live_photo,
+                        include_android_motion_photos: e.target.checked,
+                      },
+                    })
+                  }
+                />
+                Also strip Android Motion Photos (.MP.jpg)
+              </label>
+            </div>
+          </>
+        )}
       </div>
 
       {/* Expandable Advanced Options Drawer */}
