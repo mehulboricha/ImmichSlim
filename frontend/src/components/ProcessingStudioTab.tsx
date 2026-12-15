@@ -1,0 +1,243 @@
+import React, { useState } from 'react';
+import { Activity, ChevronDown, ChevronUp, Pause, Play, Square } from 'lucide-react';
+import { api, formatBytes } from '../api/client';
+import type { PipelineState } from '../types';
+
+const STAGES = [
+  'Load Check',
+  'Download',
+  'Probe',
+  'Encode / Strip Live MOV',
+  'Metadata',
+  'Verify',
+  'Upload/Write',
+  'Safe Trash',
+  'Temp Cleanup',
+];
+
+interface ProcessingStudioTabProps {
+  pipeline: PipelineState;
+  logs: { ts: string; level: string; message: string }[];
+  loadSamples: { timestamp: string; load_1m: number; paused: number }[];
+  loadThreshold: number;
+}
+
+export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
+  pipeline,
+  logs,
+  loadSamples,
+  loadThreshold,
+}) => {
+  const [logsExpanded, setLogsExpanded] = useState(true);
+
+  const pctTotal =
+    pipeline.total > 0 ? Math.min(100, Math.round((pipeline.processed / pipeline.total) * 100)) : 0;
+
+  // Build SVG sparkline points for live server load
+  const maxY = Math.max(loadThreshold + 2, ...loadSamples.map((s) => s.load_1m || 0), 10);
+  const sparkPoints = loadSamples
+    .map((s, idx) => {
+      const x = loadSamples.length > 1 ? (idx / (loadSamples.length - 1)) * 400 : 0;
+      const y = 80 - Math.min(76, (s.load_1m / maxY) * 76);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(' ');
+  const threshY = 80 - Math.min(76, (loadThreshold / maxY) * 76);
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-white flex items-center gap-2">
+            <Activity className="w-5 h-5 text-indigo-400" /> Live Processing Studio
+          </h1>
+          <p className="text-xs text-slate-400">
+            Parallel worker telemetry, 9-stage pipeline stepper, and Server Load Guard sparkline
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {pipeline.paused_by_user ? (
+            <button onClick={() => api.resumeJob()} disabled={!pipeline.running} className="btn-primary">
+              <Play className="w-3.5 h-3.5" /> Resume
+            </button>
+          ) : (
+            <button onClick={() => api.pauseJob()} disabled={!pipeline.running} className="btn-secondary">
+              <Pause className="w-3.5 h-3.5" /> Pause
+            </button>
+          )}
+          <button
+            onClick={() => api.stopJob()}
+            disabled={!pipeline.running}
+            className="px-3.5 py-2 rounded-xl bg-rose-600/80 hover:bg-rose-500 text-white text-sm font-medium inline-flex items-center gap-1.5 disabled:opacity-40"
+          >
+            <Square className="w-3.5 h-3.5" /> Stop
+          </button>
+        </div>
+      </div>
+
+      {/* Batch Summary Bar */}
+      <div className="glass-card p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-3">
+            <span
+              className={`px-2.5 py-1 rounded-full font-semibold ${
+                pipeline.paused_by_load
+                  ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40 animate-pulse'
+                  : pipeline.running
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                  : 'bg-slate-800 text-slate-400'
+              }`}
+            >
+              {pipeline.paused_by_load
+                ? 'Paused — Waiting for Server Load'
+                : pipeline.paused_by_user
+                ? 'Paused by User'
+                : pipeline.running
+                ? 'Running'
+                : 'Idle'}
+            </span>
+            <span className="text-slate-300">
+              Job: <strong>{pipeline.job_id || '—'}</strong> · Mode: <strong>{pipeline.mode || '—'}</strong>
+            </span>
+          </div>
+          <div className="text-slate-300 space-x-3">
+            <span>
+              {pipeline.processed} / {pipeline.total} ({pctTotal}%)
+            </span>
+            <span className="text-emerald-400">OK: {pipeline.succeeded}</span>
+            <span className="text-amber-400">Skip: {pipeline.skipped}</span>
+            <span className="text-rose-400">Fail: {pipeline.failed}</span>
+            <span className="text-cyan-400">Saved: {formatBytes(pipeline.bytes_saved)}</span>
+          </div>
+        </div>
+        <div className="h-2.5 rounded-full bg-slate-800 overflow-hidden">
+          <div
+            className="h-full rounded-full bg-gradient-to-r from-indigo-500 via-violet-500 to-cyan-400 transition-all duration-300"
+            style={{ width: `${pctTotal}%` }}
+          />
+        </div>
+      </div>
+
+      {/* Parallel Worker Cards + Live Server Load Sparkline */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 glass-card p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-white">Active Parallel Workers</h3>
+          {pipeline.workers.length === 0 ? (
+            <p className="text-xs text-slate-500 py-8 text-center">
+              No active workers. Start a Dry-Run or Optimization batch from Internal or External Library.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {pipeline.workers.map((w) => (
+                <div key={w.worker_id} className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-indigo-300">{w.worker_id}</span>
+                    <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">
+                      {w.stage}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-200 truncate">{w.asset_name}</p>
+                  <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-indigo-500 transition-all duration-200"
+                      style={{ width: `${w.progress_pct}%` }}
+                    />
+                  </div>
+                  <div className="flex justify-between text-[11px] text-slate-400">
+                    <span>{w.progress_pct.toFixed(0)}%</span>
+                    <span>{w.fps > 0 ? `${w.fps.toFixed(1)} fps` : w.media_type}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* 9-Stage Stepper Legend */}
+          <div className="pt-3 border-t border-slate-800/80 flex flex-wrap gap-1.5">
+            {STAGES.map((st, idx) => (
+              <span
+                key={st}
+                className="text-[10px] px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-400"
+              >
+                {idx + 1}. {st}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {/* Live Server Load Sparkline */}
+        <div className="glass-card p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white">Server Load Sparkline</h3>
+            <span className="text-[11px] text-rose-300">Threshold: {loadThreshold.toFixed(1)}</span>
+          </div>
+          <div className="bg-slate-950/70 rounded-xl border border-slate-800 p-3">
+            <svg viewBox="0 0 400 84" className="w-full h-24 overflow-visible">
+              <line
+                x1="0"
+                y1={threshY}
+                x2="400"
+                y2={threshY}
+                stroke="#f43f5e"
+                strokeDasharray="4 4"
+                strokeWidth="1"
+              />
+              {sparkPoints && (
+                <polyline
+                  fill="none"
+                  stroke="#6366f1"
+                  strokeWidth="2"
+                  strokeLinejoin="round"
+                  points={sparkPoints}
+                />
+              )}
+            </svg>
+            <div className="flex justify-between text-[10px] text-slate-500 mt-1">
+              <span>{loadSamples.length} samples</span>
+              <span>
+                Latest: {loadSamples.length > 0 ? loadSamples[loadSamples.length - 1].load_1m.toFixed(2) : '—'}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Collapsible Live Logs */}
+      <div className="glass-card overflow-hidden">
+        <button
+          onClick={() => setLogsExpanded(!logsExpanded)}
+          className="w-full px-5 py-3 flex items-center justify-between text-sm font-semibold text-white hover:bg-slate-800/30"
+        >
+          <span>Live Execution Logs ({logs.length})</span>
+          {logsExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+        </button>
+        {logsExpanded && (
+          <div className="max-h-72 overflow-y-auto px-5 pb-4 font-mono text-[11px] space-y-1 border-t border-slate-800/80 pt-3">
+            {logs.length === 0 ? (
+              <div className="text-slate-500">Waiting for logs...</div>
+            ) : (
+              logs
+                .slice()
+                .reverse()
+                .map((l, idx) => (
+                  <div
+                    key={idx}
+                    className={
+                      l.level === 'error'
+                        ? 'text-rose-300'
+                        : l.level === 'warn'
+                        ? 'text-amber-300'
+                        : 'text-slate-300'
+                    }
+                  >
+                    <span className="text-slate-500">[{l.ts?.slice(11, 19)}]</span> {l.message}
+                  </div>
+                ))
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

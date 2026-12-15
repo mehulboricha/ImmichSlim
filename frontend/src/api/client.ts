@@ -1,0 +1,100 @@
+import type { ConversionProfile, ExternalSourceConfig, ImmichUserConfig, LoadGuardConfig, RootConfig } from '../types';
+
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
+    ...options,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      msg = data.detail || data.message || msg;
+    } catch {
+      msg = await res.text();
+    }
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+export const api = {
+  getPreflight: () => request<any>('/api/preflight'),
+  getConfig: () => request<{ config: RootConfig; profiles: ConversionProfile[] }>('/api/config'),
+  saveConfig: (cfg: RootConfig) =>
+    request<{ config: RootConfig; profiles: ConversionProfile[] }>('/api/config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  saveProfile: (profile: ConversionProfile) =>
+    request<{ ok: boolean; profile: ConversionProfile }>('/api/profiles', {
+      method: 'POST',
+      body: JSON.stringify(profile),
+    }),
+  deleteProfile: (profileId: string) =>
+    request<{ ok: boolean }>(`/api/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'DELETE',
+    }),
+  previewFilename: (filename: string, mediaType: 'photo' | 'video', profile: ConversionProfile) =>
+    request<{ output_filename: string }>('/api/profiles/preview-filename', {
+      method: 'POST',
+      body: JSON.stringify({ filename, media_type: mediaType, profile }),
+    }),
+  getTempStats: () => request<any>('/api/temp/stats'),
+  cleanTemp: () => request<any>('/api/temp/clean', { method: 'POST' }),
+  getLoadStatus: () => request<any>('/api/load/status'),
+  testLoadGuard: (lg: LoadGuardConfig) =>
+    request<any>('/api/load/test', { method: 'POST', body: JSON.stringify(lg) }),
+  getDashboardStats: () => request<any>('/api/dashboard/stats'),
+  testImmichUser: (user: ImmichUserConfig) =>
+    request<any>('/api/internal/users/test', { method: 'POST', body: JSON.stringify(user) }),
+  scanInternal: (params: Record<string, string | number>) => {
+    const qs = new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString();
+    return request<any>(`/api/internal/scan?${qs}`);
+  },
+  restoreFromTrash: (user_id: string, asset_ids: string[]) =>
+    request<any>('/api/internal/restore-trash', {
+      method: 'POST',
+      body: JSON.stringify({ user_id, asset_ids }),
+    }),
+  testExternalSource: (source: ExternalSourceConfig) =>
+    request<any>('/api/external/test', { method: 'POST', body: JSON.stringify(source) }),
+  getExternalTree: (sourceId: string, relPath = '') =>
+    request<any[]>(`/api/external/tree?source_id=${encodeURIComponent(sourceId)}&rel_path=${encodeURIComponent(relPath)}`),
+  scanExternal: (params: Record<string, string | number>) => {
+    const qs = new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString();
+    return request<any>(`/api/external/scan?${qs}`);
+  },
+  startJob: (payload: {
+    mode: 'internal' | 'external';
+    items: any[];
+    profile_id?: string;
+    dry_run?: boolean;
+    strip_live_only?: boolean;
+    trigger_external_scan?: boolean;
+    source_name?: string;
+  }) => request<{ ok: boolean; job_id: string }>('/api/jobs/start', { method: 'POST', body: JSON.stringify(payload) }),
+  pauseJob: () => request('/api/jobs/pause', { method: 'POST' }),
+  resumeJob: () => request('/api/jobs/resume', { method: 'POST' }),
+  stopJob: () => request('/api/jobs/stop', { method: 'POST' }),
+  getHistory: (params: Record<string, string> = {}) => {
+    const qs = new URLSearchParams(params).toString();
+    return request<any[]>(`/api/history${qs ? `?${qs}` : ''}`);
+  },
+  generateSchedule: (params: Record<string, string | number | boolean>) => {
+    const qs = new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString();
+    return request<{ launchd_plist: string; cron_line: string; install_hint: string }>(`/api/schedule/generate?${qs}`);
+  },
+};
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
+}

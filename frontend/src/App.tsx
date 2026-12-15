@@ -1,0 +1,350 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { api } from './api/client';
+import { DashboardTab } from './components/DashboardTab';
+import { ExternalLibraryTab } from './components/ExternalLibraryTab';
+import { HistoryTab } from './components/HistoryTab';
+import { InternalLibraryTab } from './components/InternalLibraryTab';
+import { LiveStripConfirmModal } from './components/LiveStripConfirmModal';
+import { MetadataInspectorTab } from './components/MetadataInspectorTab';
+import { ProcessingStudioTab } from './components/ProcessingStudioTab';
+import { SettingsTab } from './components/SettingsTab';
+import { Sidebar } from './components/Sidebar';
+import { TopBar } from './components/TopBar';
+import type {
+  CandidateItem,
+  ConversionProfile,
+  HistoryRecord,
+  LoadReading,
+  PipelineState,
+  RootConfig,
+  TabId,
+  TempStats,
+} from './types';
+
+const DEFAULT_LOAD: LoadReading = {
+  load_1m: null,
+  load_5m: null,
+  load_15m: null,
+  status: 'unknown',
+  paused: false,
+  method: 'http',
+  error: '',
+  checked_at: '',
+};
+
+const DEFAULT_TEMP: TempStats = {
+  temp_dir: './.temp',
+  bytes_used: 0,
+  human_size: '0 B',
+  file_count: 0,
+  dir_count: 0,
+};
+
+const DEFAULT_PIPELINE: PipelineState = {
+  running: false,
+  paused_by_user: false,
+  paused_by_load: false,
+  job_id: '',
+  mode: '',
+  profile_id: 'immichslim_default',
+  dry_run: true,
+  total: 0,
+  processed: 0,
+  succeeded: 0,
+  skipped: 0,
+  failed: 0,
+  bytes_saved: 0,
+  workers: [],
+};
+
+const TAB_ORDER: TabId[] = [
+  'dashboard',
+  'internal',
+  'external',
+  'studio',
+  'inspector',
+  'settings',
+  'history',
+];
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<TabId>('dashboard');
+  const [settingsSubTab, setSettingsSubTab] = useState<any>('profiles');
+  const [config, setConfig] = useState<RootConfig | null>(null);
+  const [profiles, setProfiles] = useState<ConversionProfile[]>([]);
+  const [preflight, setPreflight] = useState<any>(null);
+  const [stats, setStats] = useState<any>(null);
+  const [history, setHistory] = useState<HistoryRecord[]>([]);
+  const [pipeline, setPipeline] = useState<PipelineState>(DEFAULT_PIPELINE);
+  const [logs, setLogs] = useState<{ ts: string; level: string; message: string }[]>([]);
+  const [loadSamples, setLoadSamples] = useState<any[]>([]);
+  const [liveConfirmAction, setLiveConfirmAction] = useState<(() => void) | null>(null);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [cfgRes, preRes, dashRes, histRes, loadRes] = await Promise.all([
+        api.getConfig(),
+        api.getPreflight(),
+        api.getDashboardStats(),
+        api.getHistory({ limit: '300' }),
+        api.getLoadStatus(),
+      ]);
+      setConfig(cfgRes.config);
+      setProfiles(cfgRes.profiles);
+      setPreflight(preRes);
+      setStats(dashRes);
+      setHistory(histRes);
+      setLoadSamples(loadRes.samples || []);
+      setPipeline((p) => ({
+        ...p,
+        temp: dashRes.temp || DEFAULT_TEMP,
+        load: loadRes.reading || DEFAULT_LOAD,
+      }));
+    } catch {
+      // Backend still starting
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  // Real-time WebSocket stream
+  useEffect(() => {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === 'state') {
+          setPipeline(msg.data);
+          if (!msg.data.running && msg.data.processed > 0) {
+            api.getDashboardStats().then(setStats).catch(() => {});
+            api.getHistory({ limit: '300' }).then(setHistory).catch(() => {});
+          }
+        } else if (msg.type === 'log') {
+          setLogs((prev) => [...prev.slice(-300), msg.data]);
+        }
+      } catch {
+        // ignore parse errors
+      }
+    };
+    return () => ws.close();
+  }, []);
+
+  // Keyboard shortcuts 1-7
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const idx = Number(e.key) - 1;
+      if (idx >= 0 && idx < TAB_ORDER.length) {
+        setActiveTab(TAB_ORDER[idx]);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  if (!config) {
+    return (
+      <div className="min-h-screen bg-obsidian flex items-center justify-center text-slate-400 text-sm">
+        Connecting to ImmichSlim backend...
+      </div>
+    );
+  }
+
+  const activeProfile =
+    profiles.find((p) => p.id === config.app.active_profile_id) || profiles[0];
+
+  const handleToggleDryRun = async () => {
+    const next = { ...config, app: { ...config.app, dry_run: !config.app.dry_run } };
+    const saved = await api.saveConfig(next);
+    setConfig(saved.config);
+  };
+
+  const handleStartJob = async (
+    mode: 'internal' | 'external',
+    opts: {
+      items: CandidateItem[];
+      profileId: string;
+      dryRun: boolean;
+      stripLiveOnly: boolean;
+      triggerExternalScan?: boolean;
+      sourceName?: string;
+    }
+  ) => {
+    await api.startJob({
+      mode,
+      items: opts.items,
+      profile_id: opts.profileId,
+      dry_run: opts.dryRun,
+      strip_live_only: opts.stripLiveOnly,
+      trigger_external_scan: opts.triggerExternalScan,
+      source_name: opts.sourceName,
+    });
+    setActiveTab('studio');
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-obsidian text-slate-100">
+      <TopBar
+        load={pipeline.load || DEFAULT_LOAD}
+        loadThreshold={config.load_guard.max_load_threshold}
+        loadGuardEnabled={config.load_guard.enabled}
+        activeProfile={activeProfile}
+        defaultEncoder={preflight?.default_video_encoder || 'hevc_videotoolbox'}
+        tempStats={pipeline.temp || stats?.temp || DEFAULT_TEMP}
+        dryRun={config.app.dry_run}
+        pausedByLoad={pipeline.paused_by_load}
+        onToggleDryRun={handleToggleDryRun}
+        onGoTempSettings={() => {
+          setSettingsSubTab('performance');
+          setActiveTab('settings');
+        }}
+      />
+
+      <div className="flex flex-1">
+        <Sidebar
+          activeTab={activeTab}
+          onSelect={setActiveTab}
+          pipelineRunning={pipeline.running}
+        />
+
+        <main className="flex-1 p-5 md:p-7 overflow-y-auto max-w-[1600px] w-full mx-auto">
+          {/* Mobile Tab Bar */}
+          <div className="flex lg:hidden gap-1.5 overflow-x-auto pb-3 mb-4 border-b border-slate-800">
+            {TAB_ORDER.map((t) => (
+              <button
+                key={t}
+                onClick={() => setActiveTab(t)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium capitalize whitespace-nowrap ${
+                  activeTab === t ? 'bg-indigo-600 text-white' : 'bg-slate-900 text-slate-400'
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+
+          {activeTab === 'dashboard' && (
+            <DashboardTab stats={stats} preflight={preflight} onRefresh={loadAll} />
+          )}
+
+          {activeTab === 'internal' && (
+            <InternalLibraryTab
+              users={config.immich_users}
+              profiles={profiles}
+              activeProfileId={config.app.active_profile_id}
+              dryRun={config.app.dry_run}
+              onStartJob={(opts) => handleStartJob('internal', opts)}
+              onRequireLiveConfirm={(cb) => setLiveConfirmAction(() => cb)}
+            />
+          )}
+
+          {activeTab === 'external' && (
+            <ExternalLibraryTab
+              sources={config.external_sources}
+              profiles={profiles}
+              activeProfileId={config.app.active_profile_id}
+              dryRun={config.app.dry_run}
+              onToggleExclusion={async (sourceId, folderName) => {
+                const updatedSources = config.external_sources.map((s) => {
+                  if (s.id !== sourceId) return s;
+                  const exists = s.exclusions.includes(folderName);
+                  return {
+                    ...s,
+                    exclusions: exists
+                      ? s.exclusions.filter((x) => x !== folderName)
+                      : [...s.exclusions, folderName],
+                  };
+                });
+                const saved = await api.saveConfig({ ...config, external_sources: updatedSources });
+                setConfig(saved.config);
+              }}
+              onStartJob={(opts) => handleStartJob('external', opts)}
+              onRequireLiveConfirm={(cb) => setLiveConfirmAction(() => cb)}
+            />
+          )}
+
+          {activeTab === 'studio' && (
+            <ProcessingStudioTab
+              pipeline={pipeline}
+              logs={logs}
+              loadSamples={loadSamples}
+              loadThreshold={config.load_guard.max_load_threshold}
+            />
+          )}
+
+          {activeTab === 'inspector' && <MetadataInspectorTab history={history} />}
+
+          {activeTab === 'settings' && (
+            <SettingsTab
+              config={config}
+              profiles={profiles}
+              tempStats={pipeline.temp || stats?.temp || DEFAULT_TEMP}
+              initialSubTab={settingsSubTab}
+              onSaveConfig={async (cfg) => {
+                const res = await api.saveConfig(cfg);
+                setConfig(res.config);
+                setProfiles(res.profiles);
+              }}
+              onProfilesChanged={loadAll}
+              onCleanTemp={async () => {
+                await api.cleanTemp();
+                await loadAll();
+              }}
+              onRequireLiveConfirm={(cb) => setLiveConfirmAction(() => cb)}
+            />
+          )}
+
+          {activeTab === 'history' && (
+            <HistoryTab
+              history={history}
+              users={config.immich_users}
+              onRefresh={loadAll}
+              onRetryFailed={async (failed) => {
+                if (failed.length === 0) return;
+                const firstMode = failed[0].mode === 'external' ? 'external' : 'internal';
+                const retryItems: CandidateItem[] = failed
+                  .filter((f) => f.mode === firstMode)
+                  .map((f) => ({
+                    id: f.original_id || f.original_path,
+                    mode: firstMode,
+                    user_id: config.immich_users.find((u) => u.name === f.user_or_share)?.id,
+                    user_name: f.user_or_share,
+                    source_id: config.external_sources.find((s) => s.name === f.user_or_share)?.id,
+                    source_name: f.user_or_share,
+                    filename: f.original_path.split('/').pop() || f.original_path,
+                    original_path: f.original_path,
+                    media_type: f.action_type === 'video_convert' ? 'video' : 'photo',
+                    age_days: 999,
+                    size_bytes: f.original_size,
+                    is_live_photo: f.action_type === 'live_photo_strip',
+                    eligible_live_strip: f.action_type === 'live_photo_strip',
+                    eligible_convert: f.action_type !== 'live_photo_strip',
+                  }));
+                await handleStartJob(firstMode, {
+                  items: retryItems,
+                  profileId: config.app.active_profile_id,
+                  dryRun: config.app.dry_run,
+                  stripLiveOnly: false,
+                });
+              }}
+            />
+          )}
+        </main>
+      </div>
+
+      <LiveStripConfirmModal
+        open={Boolean(liveConfirmAction)}
+        onCancel={() => setLiveConfirmAction(null)}
+        onConfirm={() => {
+          const fn = liveConfirmAction;
+          setLiveConfirmAction(null);
+          fn?.();
+        }}
+      />
+    </div>
+  );
+}

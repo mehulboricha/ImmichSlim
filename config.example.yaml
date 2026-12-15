@@ -1,0 +1,64 @@
+# ImmichSlim Configuration Example
+# Copy to ./data/config.yaml (never commit ./data/config.yaml or secrets!)
+
+app:
+  host: "127.0.0.1"
+  port: 8765
+  dry_run: true
+  active_profile_id: "immichslim_default"
+  temp_dir: "./.temp"
+  db_path: "./data/immichslim.db"
+
+performance:
+  photo_workers: 4
+  video_workers: 2
+  min_savings_percent: 10.0
+  global_age_days: 365
+
+load_guard:
+  enabled: true
+  method: "http" # "http" or "ssh"
+  http_url: "http://YOUR_SERVER_IP:9095/load"
+  ssh_host: "YOUR_SERVER_IP"
+  ssh_port: 22
+  ssh_user: "pi"
+  ssh_key_path: "~/.ssh/id_ed25519"
+  ssh_password: ""
+  max_load_threshold: 8.0
+  poll_interval_sec: 10
+
+immich_users:
+  - id: "user-1"
+    name: "Primary User"
+    server_url: "http://YOUR_IMMICH_SERVER:2283"
+    api_key: "YOUR_IMMICH_API_KEY"
+    enabled: true
+
+external_sources:
+  - id: "ext-1"
+    name: "Family Photos Share"
+    source_type: "volume" # "volume" or "smb"
+    volume_path: "/Volumes/Media/Photos"
+    smb_host: "YOUR_NAS_IP"
+    smb_share: "photos"
+    smb_username: "YOUR_SMB_USER"
+    smb_password: "YOUR_SMB_PASSWORD"
+    smb_base_path: ""
+    exclusions:
+      - "immich_data"
+      - "@eaDir"
+      - ".Trash"
+      - "_ImmichSlim_Trash"
+      - "#recycle"
+    trash_mode: "mirror_trash" # "mirror_trash" (_ImmichSlim_Trash) or "direct_delete"
+    immich_library_id: ""
+    trigger_immich_scan: false
+    immich_admin_url: ""
+    immich_admin_api_key: ""
+    enabled: false
+
+notifications:
+  webhook_enabled: false
+  webhook_url: "" # e.g., http://homeassistant.local:8123/api/webhook/immichslim
+  notify_on_complete: true
+  notify_on_error: true

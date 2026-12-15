@@ -1,0 +1,467 @@
+"""Mode 2 External Library scanner & storage adapter (Direct SMB via smbprotocol + Native Volume)."""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import shutil
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Protocol
+
+from backend.config import (
+    PHOTO_EXTENSIONS,
+    RAW_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    ConversionProfile,
+    ExternalSourceConfig,
+    resolve_live_photo_age_days,
+)
+from backend.media_engine import (
+    evaluate_profile_skip_reason,
+    extract_creation_datetime,
+    get_exiftool,
+    probe_video_duration,
+)
+
+
+@dataclass
+class RemoteFileEntry:
+    rel_path: str
+    name: str
+    size_bytes: int
+    mtime: float
+    parent_rel: str
+
+
+class StorageBackend(Protocol):
+    def test_connection(self) -> dict[str, Any]: ...
+    def list_tree(self, rel_path: str = "", max_depth: int = 2) -> list[dict[str, Any]]: ...
+    def walk_files(self, exclusions: list[str]) -> list[RemoteFileEntry]: ...
+    def copy_to_temp(self, rel_path: str, local_dst: Path) -> None: ...
+    def write_from_temp(self, local_src: Path, rel_path: str) -> None: ...
+    def move_to_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str: ...
+    def delete_file(self, rel_path: str) -> None: ...
+
+
+def is_path_excluded(rel_path: str, exclusions: list[str]) -> bool:
+    parts = [p.lower() for p in Path(rel_path).parts if p not in (".", "/", "")]
+    excl_set = {e.strip().lower() for e in exclusions if e.strip()}
+    return any(part in excl_set for part in parts)
+
+
+class VolumeBackend:
+    """Native mounted volume (/Volumes/... or local directory) backend."""
+
+    def __init__(self, root_path: str | Path) -> None:
+        self.root = Path(root_path).expanduser().resolve()
+
+    def _resolve_rel(self, rel_path: str) -> Path:
+        target = (self.root / rel_path).resolve()
+        if target != self.root and self.root not in target.parents:
+            raise ValueError(f"Path traversal blocked: {rel_path}")
+        return target
+
+    def test_connection(self) -> dict[str, Any]:
+        if not self.root.exists() or not self.root.is_dir():
+            raise FileNotFoundError(f"Mounted volume path does not exist: {self.root}")
+        entries = list(self.root.iterdir())
+        return {
+            "ok": True,
+            "source_type": "volume",
+            "path": str(self.root),
+            "top_entries": len(entries),
+        }
+
+    def list_tree(self, rel_path: str = "", max_depth: int = 2) -> list[dict[str, Any]]:
+        base = self._resolve_rel(rel_path)
+        if not base.exists():
+            return []
+        nodes: list[dict[str, Any]] = []
+        for entry in sorted(base.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            child_rel = str(entry.relative_to(self.root))
+            children = self.list_tree(child_rel, max_depth - 1) if max_depth > 1 else []
+            nodes.append({"name": entry.name, "rel_path": child_rel, "children": children})
+        return nodes
+
+    def walk_files(self, exclusions: list[str]) -> list[RemoteFileEntry]:
+        files: list[RemoteFileEntry] = []
+        if not self.root.exists():
+            return files
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            cur = Path(dirpath)
+            rel_dir = "" if cur == self.root else str(cur.relative_to(self.root))
+            # Prune excluded directories in-place so os.walk never enters them
+            dirnames[:] = [
+                d
+                for d in sorted(dirnames)
+                if not is_path_excluded(str(Path(rel_dir) / d) if rel_dir else d, exclusions)
+                and not d.startswith("._")
+            ]
+            for fn in sorted(filenames):
+                if fn.startswith("._") or fn == ".DS_Store":
+                    continue
+                rel_file = str(Path(rel_dir) / fn) if rel_dir else fn
+                if is_path_excluded(rel_file, exclusions):
+                    continue
+                fp = cur / fn
+                try:
+                    st = fp.stat()
+                    files.append(
+                        RemoteFileEntry(
+                            rel_path=rel_file,
+                            name=fn,
+                            size_bytes=st.st_size,
+                            mtime=st.st_mtime,
+                            parent_rel=rel_dir,
+                        )
+                    )
+                except OSError:
+                    continue
+        return files
+
+    def copy_to_temp(self, rel_path: str, local_dst: Path) -> None:
+        src = self._resolve_rel(rel_path)
+        shutil.copy2(src, local_dst)
+
+    def write_from_temp(self, local_src: Path, rel_path: str) -> None:
+        dst = self._resolve_rel(rel_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(local_src, dst)
+
+    def move_to_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str:
+        src = self._resolve_rel(rel_path)
+        trash_rel = str(Path(trash_folder) / rel_path)
+        dst = self._resolve_rel(trash_rel)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        return trash_rel
+
+    def delete_file(self, rel_path: str) -> None:
+        self._resolve_rel(rel_path).unlink(missing_ok=True)
+
+
+class SmbBackend:
+    """Direct Samba / SMB share backend via smbprotocol."""
+
+    def __init__(self, cfg: ExternalSourceConfig) -> None:
+        self.cfg = cfg
+
+    def _unc(self, rel_path: str = "") -> str:
+        parts = [self.cfg.smb_host, self.cfg.smb_share]
+        if self.cfg.smb_base_path:
+            parts.append(self.cfg.smb_base_path.strip("/\\"))
+        if rel_path:
+            parts.append(rel_path.strip("/\\").replace("/", "\\"))
+        return "\\\\" + "\\".join(p for p in parts if p)
+
+    def _register(self) -> Any:
+        import smbclient
+
+        smbclient.register_session(
+            self.cfg.smb_host,
+            username=self.cfg.smb_username or None,
+            password=self.cfg.smb_password or None,
+            port=self.cfg.smb_port,
+        )
+        return smbclient
+
+    def test_connection(self) -> dict[str, Any]:
+        smbclient = self._register()
+        entries = list(smbclient.scandir(self._unc()))
+        return {
+            "ok": True,
+            "source_type": "smb",
+            "host": self.cfg.smb_host,
+            "share": self.cfg.smb_share,
+            "top_entries": len(entries),
+        }
+
+    def list_tree(self, rel_path: str = "", max_depth: int = 2) -> list[dict[str, Any]]:
+        smbclient = self._register()
+        nodes: list[dict[str, Any]] = []
+        for entry in sorted(smbclient.scandir(self._unc(rel_path)), key=lambda e: e.name.lower()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            child_rel = posixpath.join(rel_path, entry.name) if rel_path else entry.name
+            children = self.list_tree(child_rel, max_depth - 1) if max_depth > 1 else []
+            nodes.append({"name": entry.name, "rel_path": child_rel, "children": children})
+        return nodes
+
+    def walk_files(self, exclusions: list[str]) -> list[RemoteFileEntry]:
+        smbclient = self._register()
+        files: list[RemoteFileEntry] = []
+
+        def _walk(rel_dir: str) -> None:
+            for entry in sorted(smbclient.scandir(self._unc(rel_dir)), key=lambda e: e.name.lower()):
+                if entry.name.startswith("._") or entry.name == ".DS_Store":
+                    continue
+                child_rel = posixpath.join(rel_dir, entry.name) if rel_dir else entry.name
+                if is_path_excluded(child_rel, exclusions):
+                    continue
+                if entry.is_dir():
+                    _walk(child_rel)
+                else:
+                    st = entry.stat()
+                    files.append(
+                        RemoteFileEntry(
+                            rel_path=child_rel,
+                            name=entry.name,
+                            size_bytes=st.st_size,
+                            mtime=st.st_mtime,
+                            parent_rel=rel_dir,
+                        )
+                    )
+
+        _walk("")
+        return files
+
+    def copy_to_temp(self, rel_path: str, local_dst: Path) -> None:
+        smbclient = self._register()
+        with smbclient.open_file(self._unc(rel_path), mode="rb") as src_f, local_dst.open("wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f, length=1024 * 256)
+
+    def write_from_temp(self, local_src: Path, rel_path: str) -> None:
+        smbclient = self._register()
+        parent = posixpath.dirname(rel_path)
+        if parent:
+            smbclient.makedirs(self._unc(parent), exist_ok=True)
+        with local_src.open("rb") as src_f, smbclient.open_file(self._unc(rel_path), mode="wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f, length=1024 * 256)
+
+    def move_to_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str:
+        smbclient = self._register()
+        trash_rel = posixpath.join(trash_folder, rel_path)
+        parent = posixpath.dirname(trash_rel)
+        if parent:
+            smbclient.makedirs(self._unc(parent), exist_ok=True)
+        smbclient.rename(self._unc(rel_path), self._unc(trash_rel))
+        return trash_rel
+
+    def delete_file(self, rel_path: str) -> None:
+        smbclient = self._register()
+        smbclient.remove(self._unc(rel_path))
+
+
+def get_storage_backend(cfg: ExternalSourceConfig) -> StorageBackend:
+    if cfg.source_type == "smb":
+        return SmbBackend(cfg)
+    return VolumeBackend(cfg.volume_path)
+
+
+def _determine_file_age_days(
+    entry: RemoteFileEntry,
+    backend: StorageBackend,
+    now_ts: float,
+    use_exif: bool = True,
+) -> float:
+    """Determine file age via EXIF/QuickTime creation date (for local volumes) falling back to mtime."""
+    if use_exif and isinstance(backend, VolumeBackend):
+        try:
+            full_path = backend._resolve_rel(entry.rel_path)
+            meta = get_exiftool().read_metadata(full_path)
+            dt_str, _ = extract_creation_datetime(meta)
+            if dt_str:
+                from backend.media_engine import _parse_exif_dt
+
+                dt = _parse_exif_dt(dt_str)
+                if dt:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return max(0.0, (now_ts - dt.timestamp()) / 86400.0)
+        except Exception:
+            pass
+    return max(0.0, (now_ts - entry.mtime) / 86400.0)
+
+
+def check_external_live_photo_safety(
+    mov_entry: RemoteFileEntry,
+    folder_entries: dict[str, RemoteFileEntry],
+    paired_extensions: list[str],
+    max_duration_sec: float,
+    duration_probe_fn: Any,
+) -> dict[str, Any]:
+    """
+    Mandatory Double Safety Check for External Library Live Photos:
+      Check 1: Exact same-folder, case-insensitive base filename pairing with a still image.
+      Check 2: ffprobe duration strictly <= max_duration_sec.
+    """
+    ext = Path(mov_entry.name).suffix.lower()
+    if ext != ".mov":
+        return {"is_paired": False, "is_verified_live_photo": False}
+
+    stem_lower = Path(mov_entry.name).stem.lower()
+    allowed_stills = {e.lower() for e in paired_extensions}
+
+    paired_still_entry: RemoteFileEntry | None = None
+    for candidate in folder_entries.values():
+        c_path = Path(candidate.name)
+        if c_path.suffix.lower() in allowed_stills and c_path.stem.lower() == stem_lower:
+            paired_still_entry = candidate
+            break
+
+    if paired_still_entry is None:
+        return {"is_paired": False, "is_verified_live_photo": False}
+
+    # Check 2: Duration guard via ffprobe
+    duration_sec = float(duration_probe_fn(mov_entry))
+    if duration_sec <= max_duration_sec:
+        return {
+            "is_paired": True,
+            "is_verified_live_photo": True,
+            "paired_still": paired_still_entry.name,
+            "paired_still_rel_path": paired_still_entry.rel_path,
+            "duration_sec": round(duration_sec, 2),
+            "max_duration_sec": max_duration_sec,
+            "safety_badge": f"Paired: {paired_still_entry.name} + Duration: {duration_sec:.1f}s <= {max_duration_sec:.1f}s",
+            "safety_warning": "",
+        }
+
+    # Check 1 matched, Check 2 failed -> DO NOT strip! Treat as standalone video with safety warning
+    warning = (
+        f"Skipped Live Strip: Duration {duration_sec:.1f}s > {max_duration_sec:.1f}s limit "
+        "— treated as standalone video"
+    )
+    return {
+        "is_paired": True,
+        "is_verified_live_photo": False,
+        "paired_still": paired_still_entry.name,
+        "paired_still_rel_path": paired_still_entry.rel_path,
+        "duration_sec": round(duration_sec, 2),
+        "max_duration_sec": max_duration_sec,
+        "safety_badge": "",
+        "safety_warning": warning,
+    }
+
+
+def scan_external_candidates(
+    source_cfg: ExternalSourceConfig,
+    global_age_days: int,
+    profile: ConversionProfile,
+    temp_dir: Path,
+    media_filter: str = "all",
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """Scan an external source and return eligible files with Live Photo double-safety metadata."""
+    backend = get_storage_backend(source_cfg)
+    entries = backend.walk_files(source_cfg.exclusions)
+    ref_ts = now_ts or datetime.now(timezone.utc).timestamp()
+    live_age_threshold = resolve_live_photo_age_days(global_age_days, profile.live_photo)
+
+    # Group files by folder for O(1) still-image pairing
+    by_folder: dict[str, dict[str, RemoteFileEntry]] = {}
+    for e in entries:
+        by_folder.setdefault(e.parent_rel, {})[e.name.lower()] = e
+
+    def _probe_mov_duration(mov_entry: RemoteFileEntry) -> float:
+        if isinstance(backend, VolumeBackend):
+            return probe_video_duration(backend._resolve_rel(mov_entry.rel_path))
+        # For SMB, download only into ./.temp inside isolated folder and clean up immediately
+        probe_dir = temp_dir / "_probe_mov"
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        tmp_mov = probe_dir / mov_entry.name
+        try:
+            backend.copy_to_temp(mov_entry.rel_path, tmp_mov)
+            return probe_video_duration(tmp_mov)
+        finally:
+            tmp_mov.unlink(missing_ok=True)
+
+    candidates: list[dict[str, Any]] = []
+    for entry in entries:
+        ext = Path(entry.name).suffix.lower()
+        is_photo = ext in PHOTO_EXTENSIONS or ext in RAW_EXTENSIONS
+        is_video = ext in VIDEO_EXTENSIONS
+        if not is_photo and not is_video:
+            continue
+
+        media_kind = "photo" if is_photo else "video"
+        age_days = _determine_file_age_days(entry, backend, ref_ts)
+
+        live_info: dict[str, Any] = {
+            "is_paired": False,
+            "is_verified_live_photo": False,
+            "paired_still": "",
+            "duration_sec": None,
+            "safety_badge": "",
+            "safety_warning": "",
+        }
+        if ext == ".mov":
+            folder_map = by_folder.get(entry.parent_rel, {})
+            try:
+                live_info = check_external_live_photo_safety(
+                    entry,
+                    folder_map,
+                    profile.live_photo.paired_still_extensions,
+                    profile.live_photo.external_max_duration_sec,
+                    _probe_mov_duration,
+                )
+            except Exception as exc:
+                live_info["safety_warning"] = f"ffprobe failed on paired .mov: {exc}"
+
+        if media_filter == "photos" and media_kind != "photo":
+            continue
+        if media_filter == "videos" and media_kind != "video":
+            continue
+        if media_filter == "live" and not (live_info["is_verified_live_photo"] or live_info["safety_warning"]):
+            continue
+
+        if live_info["is_verified_live_photo"]:
+            eligible_live_strip = age_days >= live_age_threshold
+            if not eligible_live_strip and profile.live_photo.policy != "compress_mov":
+                continue
+            candidates.append(
+                {
+                    "id": entry.rel_path,
+                    "mode": "external",
+                    "source_id": source_cfg.id,
+                    "source_name": source_cfg.name,
+                    "filename": entry.name,
+                    "original_path": entry.rel_path,
+                    "media_type": "video",
+                    "age_days": round(age_days, 1),
+                    "size_bytes": entry.size_bytes,
+                    "is_live_photo": True,
+                    "live_verified": True,
+                    "live_photo_paired_still": live_info["paired_still"],
+                    "live_photo_duration_sec": live_info["duration_sec"],
+                    "safety_badge": live_info["safety_badge"],
+                    "safety_warning": "",
+                    "eligible_live_strip": eligible_live_strip,
+                    "eligible_convert": profile.live_photo.policy == "compress_mov" and age_days >= live_age_threshold,
+                }
+            )
+            continue
+
+        # Standard photo or video (including paired .mov that exceeded duration limit -> safety_warning)
+        skip_reason = evaluate_profile_skip_reason(entry.name, media_kind, profile)
+        if age_days < global_age_days and not live_info["safety_warning"]:
+            continue
+        if skip_reason is not None and not live_info["safety_warning"]:
+            continue
+
+        candidates.append(
+            {
+                "id": entry.rel_path,
+                "mode": "external",
+                "source_id": source_cfg.id,
+                "source_name": source_cfg.name,
+                "filename": entry.name,
+                "original_path": entry.rel_path,
+                "media_type": media_kind,
+                "age_days": round(age_days, 1),
+                "size_bytes": entry.size_bytes,
+                "is_live_photo": False,
+                "live_verified": False,
+                "live_photo_paired_still": live_info.get("paired_still", ""),
+                "live_photo_duration_sec": live_info.get("duration_sec"),
+                "safety_badge": "",
+                "safety_warning": live_info.get("safety_warning", ""),
+                "eligible_live_strip": False,
+                "eligible_convert": (age_days >= global_age_days) and (skip_reason is None),
+            }
+        )
+
+    return candidates

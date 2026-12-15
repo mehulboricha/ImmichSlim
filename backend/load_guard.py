@@ -1,0 +1,190 @@
+"""Smart Server Load Guard for protecting low-power Immich hosts (e.g., Raspberry Pi 4)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+
+from backend.config import LoadGuardConfig
+
+
+@dataclass
+class LoadReading:
+    load_1m: float | None = None
+    load_5m: float | None = None
+    load_15m: float | None = None
+    status: str = "unknown"  # green | amber | red | disabled | error | unknown
+    paused: bool = False
+    method: str = "http"
+    error: str = ""
+    checked_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "load_1m": self.load_1m,
+            "load_5m": self.load_5m,
+            "load_15m": self.load_15m,
+            "status": self.status,
+            "paused": self.paused,
+            "method": self.method,
+            "error": self.error,
+            "checked_at": self.checked_at,
+        }
+
+
+def parse_loadavg_text(raw: str) -> tuple[float, float | None, float | None]:
+    """Parse /proc/loadavg, a single float, or a JSON payload into (1m, 5m, 15m)."""
+    text = raw.strip()
+    if not text:
+        raise ValueError("Empty load response")
+
+    if text.startswith("{"):
+        data = json.loads(text)
+        for key in ("load_1m", "load1m", "load", "1m", "value"):
+            if key in data:
+                l1 = float(data[key])
+                l5 = float(data["load_5m"]) if "load_5m" in data and data["load_5m"] is not None else None
+                l15 = float(data["load_15m"]) if "load_15m" in data and data["load_15m"] is not None else None
+                return l1, l5, l15
+        raise ValueError(f"Unsupported JSON load keys: {list(data.keys())}")
+
+    parts = text.split()
+    l1 = float(parts[0])
+    l5 = float(parts[1]) if len(parts) >= 2 else None
+    l15 = float(parts[2]) if len(parts) >= 3 else None
+    return l1, l5, l15
+
+
+def classify_load(load_1m: float, threshold: float) -> str:
+    if load_1m >= threshold:
+        return "red"
+    if load_1m >= 5.0:
+        return "amber"
+    return "green"
+
+
+class LoadGuard:
+    """Monitors remote Immich host CPU load via HTTP or SSH and throttles workers."""
+
+    def __init__(self, db: Any | None = None) -> None:
+        self.db = db
+        self.latest = LoadReading()
+        self._is_paused_by_load = False
+
+    async def probe(self, cfg: LoadGuardConfig) -> LoadReading:
+        now = datetime.now(timezone.utc).isoformat()
+        if not cfg.enabled:
+            reading = LoadReading(status="disabled", paused=False, method=cfg.method, checked_at=now)
+            self.latest = reading
+            return reading
+
+        try:
+            if cfg.method == "http":
+                l1, l5, l15 = await self._probe_http(cfg)
+            else:
+                l1, l5, l15 = await self._probe_ssh(cfg)
+
+            status = classify_load(l1, cfg.max_load_threshold)
+            paused = l1 >= cfg.max_load_threshold
+            reading = LoadReading(
+                load_1m=round(l1, 2),
+                load_5m=round(l5, 2) if l5 is not None else None,
+                load_15m=round(l15, 2) if l15 is not None else None,
+                status=status,
+                paused=paused,
+                method=cfg.method,
+                checked_at=now,
+            )
+            self.latest = reading
+            self._is_paused_by_load = paused
+            if self.db is not None:
+                self.db.record_load_sample(l1, l5, l15, paused)
+            return reading
+        except Exception as exc:
+            reading = LoadReading(
+                status="error",
+                paused=False,
+                method=cfg.method,
+                error=str(exc),
+                checked_at=now,
+            )
+            self.latest = reading
+            return reading
+
+    async def _probe_http(self, cfg: LoadGuardConfig) -> tuple[float, float | None, float | None]:
+        if not cfg.http_url or "YOUR_SERVER_IP" in cfg.http_url:
+            raise ValueError("Load Guard HTTP URL is not configured")
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(cfg.http_url)
+            resp.raise_for_status()
+            return parse_loadavg_text(resp.text)
+
+    async def _probe_ssh(self, cfg: LoadGuardConfig) -> tuple[float, float | None, float | None]:
+        if not cfg.ssh_host:
+            raise ValueError("Load Guard SSH host is not configured")
+        import asyncssh  # lazy import
+
+        connect_kwargs: dict[str, Any] = {
+            "host": cfg.ssh_host,
+            "port": cfg.ssh_port,
+            "username": cfg.ssh_user or None,
+            "known_hosts": None,
+        }
+        key_path = os.path.expanduser(cfg.ssh_key_path) if cfg.ssh_key_path else ""
+        if key_path and os.path.exists(key_path):
+            connect_kwargs["client_keys"] = [key_path]
+        if cfg.ssh_password:
+            connect_kwargs["password"] = cfg.ssh_password
+
+        async with asyncssh.connect(**connect_kwargs) as conn:
+            result = await conn.run("cat /proc/loadavg 2>/dev/null || cut -d ' ' -f1 /proc/loadavg", check=True)
+            return parse_loadavg_text(result.stdout)
+
+    async def wait_if_overloaded(
+        self,
+        cfg: LoadGuardConfig,
+        stop_event: asyncio.Event | None = None,
+        on_state_change: Callable[[bool, LoadReading], Awaitable[None]] | None = None,
+    ) -> LoadReading:
+        """Block until server 1m load drops strictly below cfg.max_load_threshold."""
+        if not cfg.enabled:
+            return LoadReading(status="disabled", paused=False, method=cfg.method)
+
+        was_paused = False
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return self.latest
+
+            reading = await self.probe(cfg)
+            # If probe errored (e.g. unconfigured endpoint), do not deadlock forever unless load actually exceeds threshold
+            if reading.status == "error" or reading.load_1m is None:
+                if was_paused and on_state_change:
+                    await on_state_change(False, reading)
+                return reading
+
+            if reading.load_1m < cfg.max_load_threshold:
+                if was_paused and on_state_change:
+                    await on_state_change(False, reading)
+                return reading
+
+            if not was_paused:
+                was_paused = True
+                if on_state_change:
+                    await on_state_change(True, reading)
+
+            # Wait poll interval, waking early if stop_event fires
+            if stop_event is not None:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=cfg.poll_interval_sec)
+                    return reading
+                except asyncio.TimeoutError:
+                    continue
+            else:
+                await asyncio.sleep(cfg.poll_interval_sec)

@@ -1,0 +1,155 @@
+# ImmichSlim — Complete Project Rebuild Prompt (`REBUILD_PROMPT.md`)
+
+> **Purpose:** This document is a complete, self-contained engineering specification and rebuild prompt for **ImmichSlim**. If the repository is ever lost, feed this prompt to an AI coding agent to regenerate the entire project, architecture, UI/UX, safety guardrails, scripts, documentation, and test suite from scratch.
+>
+> *Maintained automatically as the project evolves. Current version: `1.0.0` (2026-12-16).*
+
+---
+
+## 1. Project Identity & Core Goals
+
+Build **ImmichSlim — High-Performance Multi-User Immich Media Optimizer & Archiver**, an open-source companion application for self-hosted Immich servers running on low-power hardware (e.g., Raspberry Pi 4 4GB or home NAS).
+
+- **Execution Model:** Runs natively on macOS (no Docker) on port `8765`, leveraging Apple Silicon hardware acceleration (`hevc_videotoolbox`, `h264_videotoolbox`, macOS `sips`), while falling back cleanly to cross-platform software engines (`libx265`, `libsvtav1`, `libx264`, `pillow-heif`, `Pillow`, `avifenc`) on Intel Macs and Linux.
+- **Strict Secret Hygiene:**
+  - Never hardcode personal IP addresses, usernames, Immich API keys, SMB credentials, SSH keys, or webhook URLs anywhere in code, tests, docs, or `config.example.yaml`.
+  - Store runtime config at `./data/config.yaml` and SQLite state at `./data/immichslim.db` (both git-ignored).
+  - Mask all secrets (`••••` + last 4 chars) when returning config over REST APIs and preserve existing real secrets if masked tokens are sent back on save.
+
+---
+
+## 2. Repository Structure
+
+```text
+ImmichSlim/
+├── .github/
+│   ├── ISSUE_TEMPLATE/ (bug_report.md, feature_request.md)
+│   ├── PULL_REQUEST_TEMPLATE.md
+│   └── workflows/ci.yml              # ruff, pytest, and frontend npm run build
+├── backend/
+│   ├── __init__.py
+│   ├── cli.py                        # CLI entry point (--mode, --profile, --dry-run, --strip-live-only, preflight)
+│   ├── config.py                     # Pydantic config schemas, 4 built-in + custom profiles, filename builders, secret masking
+│   ├── database.py                   # SQLite ./data/immichslim.db (WAL mode): jobs, asset_history, load_samples, resume checks, CSV/JSON export
+│   ├── external_source.py            # Mode 2: VolumeBackend + SmbBackend (smbprotocol), exclusions, double-verified Live Photo check, _ImmichSlim_Trash
+│   ├── immich_client.py              # Mode 1: Async httpx Immich REST client, strict isExternal=false filter, API-safe Live Photo unlink+trash, album/metadata transfer, restore trash, library scan
+│   ├── load_guard.py                 # HTTP (/load) & SSH (/proc/loadavg) Server Load Guard, threshold 8.00, poll interval 10s, pause/resume wait loop
+│   ├── media_engine.py               # ffprobe HDR/DV inspection, ExifTool -stay_open runner, macOS sips + pillow-heif/Pillow/avifenc photo engine, VideoToolbox + libx265/libsvtav1/libx264 video engine, post-conversion verification
+│   ├── pipeline.py                   # Multi-worker asyncio/ThreadPool orchestrator, 9-stage stepper, WebSocket event broadcast, Dry-Run, pause/resume/stop, webhook notifications
+│   ├── preflight.py                  # System health & dependency pre-flight checker
+│   ├── scheduler.py                  # macOS launchd .plist & cron schedule generator
+│   └── main.py                       # FastAPI + Uvicorn app, lifespan .temp sweep/wipe, REST API, WS /ws/events, SPA serving
+├── frontend/
+│   ├── index.html, package.json, tsconfig.json, vite.config.ts, tailwind.config.js, postcss.config.js
+│   └── src/
+│       ├── main.tsx, App.tsx, index.css
+│       ├── types/index.ts
+│       ├── api/client.ts
+│       └── components/
+│           ├── TopBar.tsx            # Live Server Load Gauge, active Profile & Encoder badge, .temp/ pill, global Dry-Run toggle
+│           ├── Sidebar.tsx           # 7-tab navigation with keyboard shortcuts 1-7
+│           ├── DashboardTab.tsx      # KPI cards, breakdowns (by user/mode/action), Smart Savings Estimator, System Pre-Flight Health
+│           ├── InternalLibraryTab.tsx
+│           ├── ExternalLibraryTab.tsx
+│           ├── ProcessingStudioTab.tsx
+│           ├── MetadataInspectorTab.tsx
+│           ├── SettingsTab.tsx
+│           ├── HistoryTab.tsx
+│           └── LiveStripConfirmModal.tsx
+├── scripts/
+│   ├── setup.sh                      # Installs Homebrew deps (ffmpeg, exiftool, node, python), creates .venv (uv or venv), builds frontend
+│   └── start.sh                      # Auto-runs setup if needed, launches uvicorn on 127.0.0.1:8765, opens browser
+├── start.sh                          # Root convenience wrapper invoking scripts/start.sh
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── LIVE_PHOTOS_AND_HDR.md
+│   └── screenshots/.gitkeep
+├── tests/
+│   ├── conftest.py
+│   ├── test_profiles_and_filenames.py
+│   ├── test_temp_manager.py
+│   ├── test_live_photo_rules.py
+│   ├── test_metadata_and_verification.py
+│   ├── test_load_guard.py
+│   └── test_api_and_config.py
+├── .gitignore, LICENSE (MIT), README.md, CONTRIBUTING.md, CHANGELOG.md, config.example.yaml, pyproject.toml, requirements.txt
+└── REBUILD_PROMPT.md
+```
+
+---
+
+## 3. Self-Contained `./.temp` Lifecycle (`backend/temp_manager.py`)
+
+- Store all downloaded originals, intermediate encodes, ExifTool temp files, and `.mov` probe downloads strictly in `./.temp/` at project root (never `/tmp`).
+- **1. Startup Sweep:** Call `temp_mgr.startup_sweep()` in FastAPI `lifespan` startup, CLI startup, and at the start of every `PipelineManager.start_batch()`.
+- **2. Per-Asset Cleanup:** Wrap every asset in `with temp_mgr.asset_scope(key) as work_dir:` so its scratch subfolder is immediately deleted upon upload/write + verification, skip, or exception.
+- **3. Shutdown / Completion Wipe:** Call `temp_mgr.shutdown_wipe()` via `atexit`, FastAPI `lifespan` exit, CLI `finally`, and batch `finally`.
+- **4. UI & API Exposure:** `GET /api/temp/stats` and `POST /api/temp/clean` power the TopBar `.temp` usage pill and Settings "Clean .temp Now" button.
+
+---
+
+## 4. Conversion Profiles & Media Engine (`backend/config.py`, `backend/media_engine.py`)
+
+### Built-in Profiles
+1. **`immichslim_default` ("ImmichSlim Default"):** Photos -> `.heic` (Q85, original res) | Videos -> `1080p` H.265 `.mp4` (`videotoolbox`, `-q:v 65`, `-tag:v hvc1`, `preserve_10bit`, copy audio, `_h265` suffix) | Live Photos -> `keep`.
+2. **`4k_archival` ("4K Archival"):** Photos -> `.heic` (Q90, original res) | Videos -> `original` H.265 `.mp4` (`preserve_10bit`, copy audio, `_h265` suffix) | Live Photos -> `keep`.
+3. **`max_space_saver` ("Max Space Saver"):** Photos -> `.avif` (Q75, `12mp` = 4032px) | Videos -> `1080p` AV1 (`libsvtav1`, CRF 30, cap 30fps, `opus_128`, `_av1` suffix) | Live Photos -> `strip`.
+4. **`universal_compatibility` ("Universal Compatibility"):** Photos -> `.jpg` (Q88, sRGB) | Videos -> `1080p` H.264 `.mp4` (`tonemap_sdr`, `aac_192`, `_h264` suffix) | Live Photos -> `keep`.
+5. **Custom Profiles:** User-defined profiles saved in `./data/config.yaml` under `custom_profiles`.
+
+### Video & HDR Rules
+- Detect 10-bit / `bt2020` / `arib-std-b67` (HLG) / `smpte2084` (PQ) / Dolby Vision side data via `ffprobe`.
+- For `preserve_10bit`: use `-profile:v main10 -pix_fmt p010le` (VideoToolbox) or `-pix_fmt yuv420p10le` (libx265/libsvtav1) plus `-color_primaries`, `-color_trc`, `-colorspace` matching source. Always pass `-tag:v hvc1` for HEVC.
+- For `tonemap_sdr`: dynamically select `zscale`+`tonemap=hable` if compiled in, else `colorspace=all=bt709:iall=bt2020:fast=1,format=yuv420p`.
+- Scale based on short edge (`min(width, height) > max_h`) with even `-2` dimensions so portrait iPhone 4K videos (`2160x3840`) scale cleanly to `1080x1920` without ever upscaling.
+- Audio: `-c:a copy` by default with automatic retry fallback to `aac 192k` if stream copy is incompatible with container.
+- Auto-skip videos whose filename stem already ends with target suffix (`_h265`, `_av1`, `_h264`, or custom suffix).
+
+### ExifTool `-stay_open` & Verification
+- Persistent `ExifToolRunner` (`exiftool -stay_open True -@ -`) copies tags using:
+  `-TagsFromFile <original> -All:All -Keys:All -QuickTime:CreateDate -QuickTime:ModifyDate -QuickTime:CreationDate -Keys:GPSCoordinates -UserData:GPSCoordinates -GPSLatitude -GPSLongitude -Make -Model -overwrite_original`.
+- Resets `Orientation=1` if Pillow transposed pixels.
+- `verify_converted_media` checks file size > 0, creation date/timezone match (`QuickTime:CreationDate` prioritized), GPS coordinates match, and video duration match before upload/write.
+- **Space-Savings Guardrail:** Minimum savings threshold (default `10.0%`); if savings < threshold, discard output, log `skipped`, and leave original untouched.
+
+---
+
+## 5. Dual-Mode Processing & Live Photo Safety
+
+### Mode 1: Internal Library (`backend/immich_client.py`)
+- Multi-user config (`id`, `name`, `server_url`, `api_key`, `enabled`).
+- Queries `POST /api/search/metadata` with `isExternal: false` and enforces `is_internal_asset()` client-side (`isExternal`, `isTrashed`, `isOffline` excluded).
+- Independent Live Photo age evaluation via `resolve_live_photo_age_days(global_age_days, live_opts)` supporting `same_as_global`, `immediate` (0 days), and `custom_days`.
+- API-Safe Live Photo Strip: `PUT /api/assets/{still_id}` with `{"livePhotoVideoId": null}`, followed by `DELETE /api/assets` with `{"ids": [live_video_id], "force": false}`.
+- Standard asset replacement: downloads original to `./.temp`, converts, verifies, checks Server Load Guard, uploads via `POST /api/assets`, copies Albums (`GET /api/albums?assetId=...` -> `PUT /api/albums/{id}/assets`), Favorites, Archive (`visibility: "archive"`), Description, moves original to Immich Trash (`force: false`), and cleans `./.temp`.
+- Includes `POST /api/trash/restore/assets` helper exposed in History tab.
+
+### Mode 2: External Library (`backend/external_source.py`)
+- Supports both `SmbBackend` (`smbprotocol`) and `VolumeBackend` (`/Volumes/...`).
+- Folder exclusions (e.g., `immich_data`, `@eaDir`, `.Trash`, `_ImmichSlim_Trash`, `#recycle`).
+- Mandatory Double-Safety Check for External Live Photos:
+  1. Same-folder case-insensitive base filename pairing with `.heic/.heif/.jpg/.jpeg`.
+  2. `ffprobe` duration strictly `<= external_max_duration_sec` (default `5.0s`, range `2.0s–15.0s`).
+  - If paired still exists but duration > limit: DO NOT strip; surface safety warning (`Skipped Live Strip: Duration Xs > Ys limit — treated as standalone video`) and evaluate under standard video rules.
+- Default trash mode moves originals and stripped `.mov` companions to mirror-structured `_ImmichSlim_Trash` (optional `direct_delete`).
+- Optional post-batch `POST /api/libraries/{id}/scan` after Load Guard check.
+
+---
+
+## 6. Smart Server Load Guard (`backend/load_guard.py`)
+
+- Configurable HTTP endpoint (`http://YOUR_SERVER_IP:9095/load`) or SSH (`asyncssh`, `/proc/loadavg`).
+- Threshold default `8.00`, poll interval `10s`, toggleable enable/disable.
+- Green `< 5.0`, Amber `5.0–7.99`, Red `>= 8.00 — Auto-Paused`.
+- Pauses workers (`Paused — Waiting for Server Load`) without failing jobs, resuming strictly when 1m load `< max_load_threshold`.
+
+---
+
+## 7. Verification Requirements
+
+Before finalizing any change or rebuild:
+1. Run `.venv/bin/ruff check backend tests` — 0 errors.
+2. Run `.venv/bin/pytest -v` — all tests pass.
+3. Run `cd frontend && npm run build` — TypeScript + Vite build succeeds cleanly.
+4. Ensure zero personal IPs, API keys, passwords, or `./data/` / `./.temp/` files are tracked by git.
+5. Update `REBUILD_PROMPT.md` and `CHANGELOG.md` to reflect all implemented work.

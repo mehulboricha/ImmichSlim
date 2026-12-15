@@ -1,0 +1,845 @@
+"""Multi-worker async pipeline orchestrator for Internal & External modes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from backend.config import (
+    ConversionProfile,
+    ExternalSourceConfig,
+    ImmichUserConfig,
+    RootConfig,
+    build_output_filename,
+)
+from backend.database import Database
+from backend.external_source import get_storage_backend
+from backend.immich_client import ImmichClient
+from backend.load_guard import LoadGuard, LoadReading
+from backend.media_engine import (
+    convert_photo,
+    convert_video,
+    get_exiftool,
+    probe_media,
+    summarize_metadata,
+    verify_converted_media,
+)
+from backend.temp_manager import TempManager
+
+STAGES = [
+    "Load Check",
+    "Download",
+    "Probe",
+    "Encode / Strip Live MOV",
+    "Metadata",
+    "Verify",
+    "Upload/Write",
+    "Safe Trash",
+    "Temp Cleanup",
+]
+
+
+@dataclass
+class WorkerState:
+    worker_id: str
+    asset_name: str = ""
+    media_type: str = ""
+    stage: str = "Idle"
+    progress_pct: float = 0.0
+    fps: float = 0.0
+    status: str = "idle"  # idle | working | paused_load | paused_user | done
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "worker_id": self.worker_id,
+            "asset_name": self.asset_name,
+            "media_type": self.media_type,
+            "stage": self.stage,
+            "progress_pct": round(self.progress_pct, 1),
+            "fps": round(self.fps, 1),
+            "status": self.status,
+        }
+
+
+@dataclass
+class PipelineState:
+    running: bool = False
+    paused_by_user: bool = False
+    paused_by_load: bool = False
+    job_id: str = ""
+    mode: str = ""
+    profile_id: str = ""
+    dry_run: bool = True
+    total: int = 0
+    processed: int = 0
+    succeeded: int = 0
+    skipped: int = 0
+    failed: int = 0
+    bytes_saved: int = 0
+    workers: dict[str, WorkerState] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "running": self.running,
+            "paused_by_user": self.paused_by_user,
+            "paused_by_load": self.paused_by_load,
+            "job_id": self.job_id,
+            "mode": self.mode,
+            "profile_id": self.profile_id,
+            "dry_run": self.dry_run,
+            "total": self.total,
+            "processed": self.processed,
+            "succeeded": self.succeeded,
+            "skipped": self.skipped,
+            "failed": self.failed,
+            "bytes_saved": self.bytes_saved,
+            "workers": [w.to_dict() for w in self.workers.values()],
+        }
+
+
+class PipelineManager:
+    """Coordinates background optimization batches, WebSocket events, and pause/stop controls."""
+
+    def __init__(self, db: Database, temp_mgr: TempManager, load_guard: LoadGuard) -> None:
+        self.db = db
+        self.temp_mgr = temp_mgr
+        self.load_guard = load_guard
+        self.state = PipelineState()
+        self.logs: deque[dict[str, Any]] = deque(maxlen=400)
+        self._subscribers: set[asyncio.Queue[str]] = set()
+        self._stop_event = asyncio.Event()
+        self._resume_event = asyncio.Event()
+        self._resume_event.set()
+        self._current_task: asyncio.Task[None] | None = None
+
+    def subscribe(self) -> asyncio.Queue[str]:
+        q: asyncio.Queue[str] = asyncio.Queue(maxsize=200)
+        self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[str]) -> None:
+        self._subscribers.discard(q)
+
+    async def _broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        msg = json.dumps({"type": event_type, "data": payload})
+        for q in list(self._subscribers):
+            try:
+                q.put_nowait(msg)
+            except asyncio.QueueFull:
+                pass
+
+    async def log(self, level: str, message: str) -> None:
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "level": level,
+            "message": message,
+        }
+        self.logs.append(entry)
+        await self._broadcast("log", entry)
+
+    async def emit_state(self) -> None:
+        data = self.state.to_dict()
+        data["temp"] = self.temp_mgr.get_stats()
+        data["load"] = self.load_guard.latest.to_dict()
+        await self._broadcast("state", data)
+
+    def pause(self) -> None:
+        self.state.paused_by_user = True
+        self._resume_event.clear()
+
+    def resume(self) -> None:
+        self.state.paused_by_user = False
+        self._resume_event.set()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._resume_event.set()
+
+    async def _wait_if_paused(self, worker: WorkerState) -> bool:
+        """Wait for manual pause or Server Load Guard. Returns False if stopped."""
+        if self._stop_event.is_set():
+            return False
+        if self.state.paused_by_user:
+            worker.status = "paused_user"
+            worker.stage = "Paused by User"
+            await self.emit_state()
+            await self._resume_event.wait()
+        return not self._stop_event.is_set()
+
+    async def start_batch(
+        self,
+        cfg: RootConfig,
+        mode: str,
+        items: list[dict[str, Any]],
+        profile: ConversionProfile,
+        dry_run: bool,
+        strip_live_only: bool = False,
+        trigger_external_scan: bool = False,
+        source_name: str = "",
+    ) -> str:
+        if self.state.running:
+            raise RuntimeError("A processing job is already running")
+
+        self._stop_event.clear()
+        self._resume_event.set()
+        self.temp_mgr.startup_sweep()
+
+        job_id = self.db.create_job(
+            mode=mode,
+            source_name=source_name or mode,
+            profile_id=profile.id,
+            dry_run=dry_run,
+            total_items=len(items),
+        )
+        self.state = PipelineState(
+            running=True,
+            job_id=job_id,
+            mode=mode,
+            profile_id=profile.id,
+            dry_run=dry_run,
+            total=len(items),
+        )
+        await self.log(
+            "info",
+            f"Started {mode} batch ({len(items)} items) | profile={profile.name} | dry_run={dry_run} | strip_live_only={strip_live_only}",
+        )
+        await self.emit_state()
+
+        self._current_task = asyncio.create_task(
+            self._run_batch(cfg, mode, items, profile, dry_run, strip_live_only, trigger_external_scan, job_id)
+        )
+        return job_id
+
+    async def _run_batch(
+        self,
+        cfg: RootConfig,
+        mode: str,
+        items: list[dict[str, Any]],
+        profile: ConversionProfile,
+        dry_run: bool,
+        strip_live_only: bool,
+        trigger_external_scan: bool,
+        job_id: str,
+    ) -> None:
+        photo_sem = asyncio.Semaphore(cfg.performance.photo_workers)
+        video_sem = asyncio.Semaphore(cfg.performance.video_workers)
+        users_by_id = {u.id: u for u in cfg.immich_users}
+        ext_by_id = {e.id: e for e in cfg.external_sources}
+        touched_ext_sources: set[str] = set()
+
+        async def _load_state_cb(is_paused: bool, reading: LoadReading) -> None:
+            self.state.paused_by_load = is_paused
+            if is_paused:
+                await self.log(
+                    "warn",
+                    f"Paused — Waiting for Server Load ({reading.load_1m} >= {cfg.load_guard.max_load_threshold})",
+                )
+            else:
+                await self.log(
+                    "info",
+                    f"Server Load recovered ({reading.load_1m} < {cfg.load_guard.max_load_threshold}) — resuming workers",
+                )
+            await self.emit_state()
+
+        async def _process_one(idx: int, item: dict[str, Any]) -> None:
+            if self._stop_event.is_set():
+                return
+
+            wid = f"w-{(idx % max(1, cfg.performance.photo_workers + cfg.performance.video_workers)) + 1}"
+            worker = WorkerState(
+                worker_id=wid,
+                asset_name=item.get("filename", item.get("original_path", "item")),
+                media_type=item.get("media_type", "photo"),
+                stage="Load Check",
+                status="working",
+            )
+            self.state.workers[wid] = worker
+
+            sem = video_sem if (item.get("media_type") == "video" and not item.get("eligible_live_strip")) else photo_sem
+            async with sem:
+                if not await self._wait_if_paused(worker):
+                    return
+
+                # Resume check (skip items already completed in a real run)
+                action_type = (
+                    "live_photo_strip"
+                    if (item.get("eligible_live_strip") and (profile.live_photo.policy == "strip" or strip_live_only))
+                    else ("video_convert" if item.get("media_type") == "video" else "photo_convert")
+                )
+                if not dry_run and self.db.is_already_processed(
+                    mode=mode,
+                    original_id=item.get("id", "") if mode == "internal" else "",
+                    original_path=item.get("original_path", ""),
+                    action_type=action_type,
+                ):
+                    self.state.processed += 1
+                    self.state.skipped += 1
+                    await self.log("info", f"Resume skip (already processed): {worker.asset_name}")
+                    await self.emit_state()
+                    return
+
+                try:
+                    await self.load_guard.wait_if_overloaded(
+                        cfg.load_guard,
+                        stop_event=self._stop_event,
+                        on_state_change=_load_state_cb,
+                    )
+                    if self._stop_event.is_set():
+                        return
+
+                    if mode == "internal":
+                        user = users_by_id.get(item.get("user_id", ""))
+                        if not user:
+                            raise RuntimeError(f"Immich user {item.get('user_id')} not found")
+                        await self._process_internal_item(
+                            cfg, user, item, profile, dry_run, strip_live_only, job_id, worker, _load_state_cb
+                        )
+                    else:
+                        ext_cfg = ext_by_id.get(item.get("source_id", ""))
+                        if not ext_cfg:
+                            raise RuntimeError(f"External source {item.get('source_id')} not found")
+                        await self._process_external_item(
+                            cfg, ext_cfg, item, profile, dry_run, strip_live_only, job_id, worker, _load_state_cb
+                        )
+                        touched_ext_sources.add(ext_cfg.id)
+
+                except Exception as exc:
+                    self.state.processed += 1
+                    self.state.failed += 1
+                    await self.log("error", f"Failed {worker.asset_name}: {exc}")
+                    self.db.record_asset(
+                        {
+                            "job_id": job_id,
+                            "mode": mode,
+                            "action_type": action_type,
+                            "user_or_share": item.get("user_name") or item.get("source_name") or "",
+                            "profile_id": profile.id,
+                            "original_id": item.get("id", ""),
+                            "original_path": item.get("original_path", ""),
+                            "original_size": item.get("size_bytes", 0),
+                            "status": "failed",
+                            "dry_run": dry_run,
+                            "error_log": str(exc),
+                        }
+                    )
+                finally:
+                    worker.status = "done"
+                    worker.stage = "Temp Cleanup"
+                    self.db.update_job(
+                        job_id,
+                        processed_items=self.state.processed,
+                        succeeded_items=self.state.succeeded,
+                        skipped_items=self.state.skipped,
+                        failed_items=self.state.failed,
+                        bytes_saved=self.state.bytes_saved,
+                    )
+                    await self.emit_state()
+
+        try:
+            tasks = [asyncio.create_task(_process_one(i, item)) for i, item in enumerate(items)]
+            await asyncio.gather(*tasks)
+
+            # Optional Post-Batch Immich External Library Scan
+            if mode == "external" and trigger_external_scan and not dry_run and not self._stop_event.is_set():
+                for sid in touched_ext_sources:
+                    ext_cfg = ext_by_id.get(sid)
+                    if ext_cfg and ext_cfg.immich_library_id and ext_cfg.immich_admin_url and ext_cfg.immich_admin_api_key:
+                        await self.load_guard.wait_if_overloaded(
+                            cfg.load_guard,
+                            stop_event=self._stop_event,
+                            on_state_change=_load_state_cb,
+                        )
+                        client = ImmichClient(ext_cfg.immich_admin_url, ext_cfg.immich_admin_api_key)
+                        await client.trigger_library_scan(ext_cfg.immich_library_id)
+                        await self.log("info", f"Triggered Immich External Library scan for {ext_cfg.name}")
+
+            final_status = "stopped" if self._stop_event.is_set() else "completed"
+            self.db.update_job(
+                job_id,
+                status=final_status,
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                processed_items=self.state.processed,
+                succeeded_items=self.state.succeeded,
+                skipped_items=self.state.skipped,
+                failed_items=self.state.failed,
+                bytes_saved=self.state.bytes_saved,
+            )
+            await self.log(
+                "info",
+                f"Batch {final_status}: {self.state.succeeded} succeeded, {self.state.skipped} skipped, {self.state.failed} failed, saved {self.state.bytes_saved} bytes",
+            )
+            await self._send_webhook(cfg, final_status)
+        except Exception as exc:
+            self.db.update_job(
+                job_id,
+                status="failed",
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                error_message=str(exc),
+            )
+            await self.log("error", f"Batch aborted with error: {exc}")
+            await self._send_webhook(cfg, "failed", str(exc))
+        finally:
+            self.state.running = False
+            self.state.paused_by_load = False
+            self.state.paused_by_user = False
+            # Automatic post-run ./.temp wipe
+            self.temp_mgr.shutdown_wipe()
+            await self.emit_state()
+
+    async def _process_internal_item(
+        self,
+        cfg: RootConfig,
+        user: ImmichUserConfig,
+        item: dict[str, Any],
+        profile: ConversionProfile,
+        dry_run: bool,
+        strip_live_only: bool,
+        job_id: str,
+        worker: WorkerState,
+        load_cb: Any,
+    ) -> None:
+        client = ImmichClient(user.server_url, user.api_key)
+        asset_id = item["id"]
+        filename = item["filename"]
+        do_live_strip = item.get("eligible_live_strip") and (profile.live_photo.policy == "strip" or strip_live_only)
+
+        # Step A: Live Photo -> Still Photo (API-Safe)
+        if do_live_strip:
+            worker.stage = "Encode / Strip Live MOV"
+            await self.emit_state()
+            mov_id = item.get("live_photo_video_id", "")
+            mov_size = int(item.get("live_photo_video_size") or 0)
+            if not dry_run and mov_id:
+                await self.load_guard.wait_if_overloaded(cfg.load_guard, self._stop_event, load_cb)
+                await client.strip_live_photo_companion(asset_id, mov_id)
+            self.state.succeeded += 1
+            self.state.bytes_saved += mov_size
+            self.db.record_asset(
+                {
+                    "job_id": job_id,
+                    "mode": "internal",
+                    "action_type": "live_photo_strip",
+                    "user_or_share": user.name,
+                    "profile_id": profile.id,
+                    "original_id": mov_id or asset_id,
+                    "original_path": f"{filename} (Live .MOV companion)",
+                    "new_id": asset_id,
+                    "new_path": filename,
+                    "original_size": mov_size,
+                    "new_size": 0,
+                    "bytes_saved": mov_size,
+                    "live_photo_paired_still": filename,
+                    "status": "success",
+                    "dry_run": dry_run,
+                }
+            )
+            await self.log("info", f"{'[DRY-RUN] ' if dry_run else ''}Stripped Live Photo .MOV for {filename} (saved {mov_size} B)")
+            if strip_live_only or not item.get("eligible_convert"):
+                self.state.processed += 1
+                return
+
+        if strip_live_only or not item.get("eligible_convert"):
+            self.state.processed += 1
+            self.state.skipped += 1
+            return
+
+        media_type = item["media_type"]
+        out_name = build_output_filename(filename, media_type, profile)
+
+        if dry_run:
+            self.state.processed += 1
+            self.state.succeeded += 1
+            est_saved = int(item.get("size_bytes", 0) * (0.45 if media_type == "video" else 0.35))
+            self.state.bytes_saved += est_saved
+            self.db.record_asset(
+                {
+                    "job_id": job_id,
+                    "mode": "internal",
+                    "action_type": f"{media_type}_convert",
+                    "user_or_share": user.name,
+                    "profile_id": profile.id,
+                    "original_id": asset_id,
+                    "original_path": filename,
+                    "new_path": out_name,
+                    "original_size": item.get("size_bytes", 0),
+                    "new_size": max(0, item.get("size_bytes", 0) - est_saved),
+                    "bytes_saved": est_saved,
+                    "hdr_flag": item.get("is_hdr", False),
+                    "status": "success",
+                    "dry_run": True,
+                }
+            )
+            await self.log("info", f"[DRY-RUN] Would convert {filename} -> {out_name}")
+            return
+
+        loop = asyncio.get_running_loop()
+        with self.temp_mgr.asset_scope(f"int_{asset_id}_{uuid.uuid4().hex[:6]}") as work_dir:
+            src_local = work_dir / filename
+            dst_local = work_dir / out_name
+
+            worker.stage = "Download"
+            await self.emit_state()
+            orig_size = await client.download_original(asset_id, src_local)
+
+            worker.stage = "Probe"
+            await self.emit_state()
+            orig_probe = await loop.run_in_executor(None, probe_media, src_local)
+            orig_meta_raw = await loop.run_in_executor(None, get_exiftool().read_metadata, src_local)
+            orig_meta_summary = summarize_metadata(orig_meta_raw, orig_probe)
+
+            worker.stage = "Encode / Strip Live MOV"
+            await self.emit_state()
+
+            def _progress_cb(pct: float, fps: float) -> None:
+                worker.progress_pct = pct
+                worker.fps = fps
+
+            if media_type == "photo":
+                enc_info = await loop.run_in_executor(None, convert_photo, src_local, dst_local, profile.photo)
+            else:
+                enc_info = await loop.run_in_executor(
+                    None,
+                    convert_video,
+                    src_local,
+                    dst_local,
+                    profile.video,
+                    orig_probe,
+                    None,
+                    _progress_cb,
+                    lambda: self._stop_event.is_set(),
+                )
+
+            worker.stage = "Verify"
+            await self.emit_state()
+            ver = await loop.run_in_executor(
+                None, verify_converted_media, src_local, dst_local, media_type, None, orig_probe
+            )
+            if not ver.ok:
+                raise RuntimeError(f"Verification failed: {ver.reason}")
+
+            new_size = dst_local.stat().st_size
+            savings_pct = ((orig_size - new_size) / orig_size * 100.0) if orig_size > 0 else 0.0
+            if savings_pct < cfg.performance.min_savings_percent:
+                self.state.processed += 1
+                self.state.skipped += 1
+                self.db.record_asset(
+                    {
+                        "job_id": job_id,
+                        "mode": "internal",
+                        "action_type": f"{media_type}_convert",
+                        "user_or_share": user.name,
+                        "profile_id": profile.id,
+                        "original_id": asset_id,
+                        "original_path": filename,
+                        "original_size": orig_size,
+                        "new_size": new_size,
+                        "bytes_saved": 0,
+                        "status": "skipped",
+                        "dry_run": False,
+                        "error_log": f"Skipped (minimal savings: {savings_pct:.1f}% < {cfg.performance.min_savings_percent}%)",
+                    }
+                )
+                await self.log("info", f"Skipped (minimal savings {savings_pct:.1f}%): {filename}")
+                return
+
+            new_probe = await loop.run_in_executor(None, probe_media, dst_local)
+            new_meta_raw = await loop.run_in_executor(None, get_exiftool().read_metadata, dst_local)
+            new_meta_summary = summarize_metadata(new_meta_raw, new_probe)
+
+            worker.stage = "Load Check"
+            await self.emit_state()
+            await self.load_guard.wait_if_overloaded(cfg.load_guard, self._stop_event, load_cb)
+
+            worker.stage = "Upload/Write"
+            await self.emit_state()
+            albums = await client.get_asset_albums(asset_id)
+            uploaded = await client.upload_asset(
+                dst_local,
+                file_created_at=item.get("file_created_at") or datetime.now(timezone.utc).isoformat(),
+                file_modified_at=item.get("file_modified_at") or datetime.now(timezone.utc).isoformat(),
+                is_favorite=bool(item.get("is_favorite")),
+            )
+            new_id = uploaded.get("id", "")
+            for alb in albums:
+                if alb.get("id") and new_id:
+                    await client.add_asset_to_album(alb["id"], new_id)
+            update_payload: dict[str, Any] = {}
+            if item.get("description"):
+                update_payload["description"] = item["description"]
+            if item.get("is_archived"):
+                update_payload["visibility"] = "archive"
+            if update_payload and new_id:
+                await client.update_asset(new_id, update_payload)
+
+            worker.stage = "Safe Trash"
+            await self.emit_state()
+            await client.trash_assets([asset_id])
+
+            bytes_saved = max(0, orig_size - new_size)
+            self.state.processed += 1
+            self.state.succeeded += 1
+            self.state.bytes_saved += bytes_saved
+            self.db.record_asset(
+                {
+                    "job_id": job_id,
+                    "mode": "internal",
+                    "action_type": f"{media_type}_convert",
+                    "user_or_share": user.name,
+                    "profile_id": profile.id,
+                    "original_id": asset_id,
+                    "original_path": filename,
+                    "new_id": new_id,
+                    "new_path": out_name,
+                    "original_size": orig_size,
+                    "new_size": new_size,
+                    "bytes_saved": bytes_saved,
+                    "hdr_flag": orig_probe.is_hdr,
+                    "hdr_format": orig_probe.hdr_format,
+                    "codec": new_probe.codec_name,
+                    "encoder": enc_info.get("encoder") or enc_info.get("engine", ""),
+                    "encoding_fps": enc_info.get("encoding_fps", 0.0),
+                    "original_meta": orig_meta_summary,
+                    "new_meta": new_meta_summary,
+                    "status": "success",
+                    "dry_run": False,
+                }
+            )
+            await self.log("info", f"Converted {filename} -> {out_name} (saved {bytes_saved} B, {savings_pct:.1f}%)")
+
+    async def _process_external_item(
+        self,
+        cfg: RootConfig,
+        ext_cfg: ExternalSourceConfig,
+        item: dict[str, Any],
+        profile: ConversionProfile,
+        dry_run: bool,
+        strip_live_only: bool,
+        job_id: str,
+        worker: WorkerState,
+        load_cb: Any,
+    ) -> None:
+        backend = get_storage_backend(ext_cfg)
+        rel_path = item["original_path"]
+        filename = item["filename"]
+        do_live_strip = item.get("eligible_live_strip") and (profile.live_photo.policy == "strip" or strip_live_only)
+
+        if do_live_strip:
+            worker.stage = "Safe Trash"
+            await self.emit_state()
+            trash_rel = ""
+            if not dry_run:
+                if ext_cfg.trash_mode == "direct_delete":
+                    backend.delete_file(rel_path)
+                else:
+                    trash_rel = backend.move_to_mirror_trash(rel_path)
+            size_b = int(item.get("size_bytes", 0))
+            self.state.processed += 1
+            self.state.succeeded += 1
+            self.state.bytes_saved += size_b
+            self.db.record_asset(
+                {
+                    "job_id": job_id,
+                    "mode": "external",
+                    "action_type": "live_photo_strip",
+                    "user_or_share": ext_cfg.name,
+                    "profile_id": profile.id,
+                    "original_path": rel_path,
+                    "new_path": trash_rel or "(deleted)",
+                    "original_size": size_b,
+                    "new_size": 0,
+                    "bytes_saved": size_b,
+                    "live_photo_paired_still": item.get("live_photo_paired_still", ""),
+                    "live_photo_duration_sec": item.get("live_photo_duration_sec"),
+                    "status": "success",
+                    "dry_run": dry_run,
+                }
+            )
+            await self.log(
+                "info",
+                f"{'[DRY-RUN] ' if dry_run else ''}Stripped External Live .MOV {rel_path} "
+                f"(paired={item.get('live_photo_paired_still')}, dur={item.get('live_photo_duration_sec')}s)",
+            )
+            return
+
+        if strip_live_only or not item.get("eligible_convert"):
+            self.state.processed += 1
+            self.state.skipped += 1
+            return
+
+        media_type = item["media_type"]
+        out_name = build_output_filename(filename, media_type, profile)
+        parent_rel = str(Path(rel_path).parent)
+        out_rel = out_name if parent_rel in ("", ".") else str(Path(parent_rel) / out_name)
+
+        if dry_run:
+            self.state.processed += 1
+            self.state.succeeded += 1
+            est_saved = int(item.get("size_bytes", 0) * (0.45 if media_type == "video" else 0.35))
+            self.state.bytes_saved += est_saved
+            self.db.record_asset(
+                {
+                    "job_id": job_id,
+                    "mode": "external",
+                    "action_type": f"{media_type}_convert",
+                    "user_or_share": ext_cfg.name,
+                    "profile_id": profile.id,
+                    "original_path": rel_path,
+                    "new_path": out_rel,
+                    "original_size": item.get("size_bytes", 0),
+                    "new_size": max(0, item.get("size_bytes", 0) - est_saved),
+                    "bytes_saved": est_saved,
+                    "status": "success",
+                    "dry_run": True,
+                }
+            )
+            await self.log("info", f"[DRY-RUN] Would convert {rel_path} -> {out_rel}")
+            return
+
+        loop = asyncio.get_running_loop()
+        with self.temp_mgr.asset_scope(f"ext_{uuid.uuid4().hex[:8]}") as work_dir:
+            src_local = work_dir / filename
+            dst_local = work_dir / out_name
+
+            worker.stage = "Download"
+            await self.emit_state()
+            await loop.run_in_executor(None, backend.copy_to_temp, rel_path, src_local)
+            orig_size = src_local.stat().st_size
+
+            worker.stage = "Probe"
+            await self.emit_state()
+            orig_probe = await loop.run_in_executor(None, probe_media, src_local)
+            orig_meta_raw = await loop.run_in_executor(None, get_exiftool().read_metadata, src_local)
+            orig_meta_summary = summarize_metadata(orig_meta_raw, orig_probe)
+
+            worker.stage = "Encode / Strip Live MOV"
+            await self.emit_state()
+
+            def _progress_cb(pct: float, fps: float) -> None:
+                worker.progress_pct = pct
+                worker.fps = fps
+
+            if media_type == "photo":
+                enc_info = await loop.run_in_executor(None, convert_photo, src_local, dst_local, profile.photo)
+            else:
+                enc_info = await loop.run_in_executor(
+                    None,
+                    convert_video,
+                    src_local,
+                    dst_local,
+                    profile.video,
+                    orig_probe,
+                    None,
+                    _progress_cb,
+                    lambda: self._stop_event.is_set(),
+                )
+
+            worker.stage = "Verify"
+            await self.emit_state()
+            ver = await loop.run_in_executor(
+                None, verify_converted_media, src_local, dst_local, media_type, None, orig_probe
+            )
+            if not ver.ok:
+                raise RuntimeError(f"Verification failed: {ver.reason}")
+
+            new_size = dst_local.stat().st_size
+            savings_pct = ((orig_size - new_size) / orig_size * 100.0) if orig_size > 0 else 0.0
+            if savings_pct < cfg.performance.min_savings_percent:
+                self.state.processed += 1
+                self.state.skipped += 1
+                self.db.record_asset(
+                    {
+                        "job_id": job_id,
+                        "mode": "external",
+                        "action_type": f"{media_type}_convert",
+                        "user_or_share": ext_cfg.name,
+                        "profile_id": profile.id,
+                        "original_path": rel_path,
+                        "original_size": orig_size,
+                        "new_size": new_size,
+                        "bytes_saved": 0,
+                        "status": "skipped",
+                        "dry_run": False,
+                        "error_log": f"Skipped (minimal savings: {savings_pct:.1f}% < {cfg.performance.min_savings_percent}%)",
+                    }
+                )
+                await self.log("info", f"Skipped (minimal savings {savings_pct:.1f}%): {rel_path}")
+                return
+
+            new_probe = await loop.run_in_executor(None, probe_media, dst_local)
+            new_meta_raw = await loop.run_in_executor(None, get_exiftool().read_metadata, dst_local)
+            new_meta_summary = summarize_metadata(new_meta_raw, new_probe)
+
+            worker.stage = "Upload/Write"
+            await self.emit_state()
+            await loop.run_in_executor(None, backend.write_from_temp, dst_local, out_rel)
+
+            worker.stage = "Safe Trash"
+            await self.emit_state()
+            if out_rel != rel_path:
+                if ext_cfg.trash_mode == "direct_delete":
+                    await loop.run_in_executor(None, backend.delete_file, rel_path)
+                else:
+                    await loop.run_in_executor(None, backend.move_to_mirror_trash, rel_path)
+
+            bytes_saved = max(0, orig_size - new_size)
+            self.state.processed += 1
+            self.state.succeeded += 1
+            self.state.bytes_saved += bytes_saved
+            self.db.record_asset(
+                {
+                    "job_id": job_id,
+                    "mode": "external",
+                    "action_type": f"{media_type}_convert",
+                    "user_or_share": ext_cfg.name,
+                    "profile_id": profile.id,
+                    "original_path": rel_path,
+                    "new_path": out_rel,
+                    "original_size": orig_size,
+                    "new_size": new_size,
+                    "bytes_saved": bytes_saved,
+                    "hdr_flag": orig_probe.is_hdr,
+                    "hdr_format": orig_probe.hdr_format,
+                    "codec": new_probe.codec_name,
+                    "encoder": enc_info.get("encoder") or enc_info.get("engine", ""),
+                    "encoding_fps": enc_info.get("encoding_fps", 0.0),
+                    "original_meta": orig_meta_summary,
+                    "new_meta": new_meta_summary,
+                    "status": "success",
+                    "dry_run": False,
+                }
+            )
+            await self.log("info", f"Converted {rel_path} -> {out_rel} (saved {bytes_saved} B, {savings_pct:.1f}%)")
+
+    async def _send_webhook(self, cfg: RootConfig, status: str, error: str = "") -> None:
+        notif = cfg.notifications
+        if not notif.webhook_enabled or not notif.webhook_url:
+            return
+        if status == "failed" and not notif.notify_on_error:
+            return
+        if status == "completed" and not notif.notify_on_complete:
+            return
+        payload = {
+            "event": f"immichslim_job_{status}",
+            "job_id": self.state.job_id,
+            "mode": self.state.mode,
+            "profile_id": self.state.profile_id,
+            "dry_run": self.state.dry_run,
+            "succeeded": self.state.succeeded,
+            "skipped": self.state.skipped,
+            "failed": self.state.failed,
+            "bytes_saved": self.state.bytes_saved,
+            "error": error,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(notif.webhook_url, json=payload)
+        except Exception:
+            pass
