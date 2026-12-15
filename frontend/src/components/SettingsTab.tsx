@@ -5,6 +5,7 @@ import {
   CalendarClock,
   Cpu,
   FolderKanban,
+  FolderOpen,
   HardDrive,
   Lock,
   Plus,
@@ -15,6 +16,7 @@ import {
   Users,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { FolderPickerModal } from './FolderPickerModal';
 import { ProfileOptionsEditor } from './ProfileOptionsEditor';
 import type {
   ConversionProfile,
@@ -410,6 +412,7 @@ const ExternalSourceCard: React.FC<ExternalSourceCardProps> = ({
   const [cardTab, setCardTab] = useState<'connection' | 'profiles' | 'load_guard'>('connection');
   const [sourceTest, setSourceTest] = useState<LoadTestResult | null>(null);
   const [testingSrc, setTestingSrc] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
 
   const isStandalone = !s.immich_instance_id;
   const linkedInst = instances.find((i) => i.id === s.immich_instance_id);
@@ -535,48 +538,103 @@ const ExternalSourceCard: React.FC<ExternalSourceCardProps> = ({
       {(!isStandalone || cardTab === 'connection' || hideInstanceSelector) && (
         <div className="space-y-3">
           {s.source_type === 'volume' ? (
-            <input
-              type="text"
-              placeholder="/Volumes/Photos"
-              value={s.volume_path}
-              onChange={(e) => onChange({ ...s, volume_path: e.target.value })}
-              className="input-field"
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                placeholder="/Volumes/Photos"
+                value={s.volume_path}
+                onChange={(e) => onChange({ ...s, volume_path: e.target.value })}
+                className="input-field flex-1 min-w-[220px]"
+              />
+              <button
+                type="button"
+                onClick={() => setPickerOpen(true)}
+                className="btn-secondary shrink-0"
+              >
+                <HardDrive className="w-3.5 h-3.5" /> Browse Volumes
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const res = await api.pickMacosFolder();
+                    if (res.ok && res.path) {
+                      onChange({ ...s, volume_path: res.path });
+                    }
+                  } catch (e: any) {
+                    setSourceTest({ ok: false, text: e.message || 'Finder picker failed' });
+                  }
+                }}
+                className="btn-secondary shrink-0 text-indigo-300 border-indigo-500/30"
+              >
+                <FolderOpen className="w-3.5 h-3.5" /> Choose in Finder
+              </button>
+            </div>
           ) : (
-            <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
-              <input
-                placeholder="SMB Host"
-                value={s.smb_host}
-                onChange={(e) => onChange({ ...s, smb_host: e.target.value })}
-                className="input-field"
-              />
-              <input
-                placeholder="Share Name"
-                value={s.smb_share}
-                onChange={(e) => onChange({ ...s, smb_share: e.target.value })}
-                className="input-field"
-              />
-              <input
-                placeholder="Base Subpath"
-                value={s.smb_base_path}
-                onChange={(e) => onChange({ ...s, smb_base_path: e.target.value })}
-                className="input-field"
-              />
-              <input
-                placeholder="Username"
-                value={s.smb_username}
-                onChange={(e) => onChange({ ...s, smb_username: e.target.value })}
-                className="input-field"
-              />
-              <input
-                type="password"
-                placeholder="Password"
-                value={s.smb_password}
-                onChange={(e) => onChange({ ...s, smb_password: e.target.value })}
-                className="input-field"
-              />
+            <div className="space-y-2">
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                <input
+                  placeholder="SMB Address / Host (e.g. 192.168.1.50)"
+                  value={s.smb_host}
+                  onChange={(e) => onChange({ ...s, smb_host: e.target.value })}
+                  className="input-field md:col-span-4"
+                />
+                <input
+                  placeholder="Username"
+                  value={s.smb_username}
+                  onChange={(e) => onChange({ ...s, smb_username: e.target.value })}
+                  className="input-field md:col-span-3"
+                />
+                <input
+                  type="password"
+                  placeholder="Password"
+                  value={s.smb_password}
+                  onChange={(e) => onChange({ ...s, smb_password: e.target.value })}
+                  className="input-field md:col-span-3"
+                />
+                <button
+                  type="button"
+                  disabled={!s.smb_host.trim()}
+                  onClick={() => setPickerOpen(true)}
+                  className="btn-secondary md:col-span-2 justify-center disabled:opacity-40"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" /> Browse Share
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                <input
+                  placeholder="Selected Share (auto-filled via Browse Share)"
+                  value={s.smb_share}
+                  onChange={(e) => onChange({ ...s, smb_share: e.target.value })}
+                  className="input-field md:col-span-5"
+                />
+                <input
+                  placeholder="Subfolder Path (optional, e.g. Photos/Archive)"
+                  value={s.smb_base_path}
+                  onChange={(e) => onChange({ ...s, smb_base_path: e.target.value })}
+                  className="input-field md:col-span-5"
+                />
+                <input
+                  type="number"
+                  placeholder="Port"
+                  title="SMB Port (default 445)"
+                  value={s.smb_port || 445}
+                  onChange={(e) => onChange({ ...s, smb_port: Number(e.target.value) || 445 })}
+                  className="input-field md:col-span-2"
+                />
+              </div>
             </div>
           )}
+
+          <FolderPickerModal
+            open={pickerOpen}
+            source={s}
+            onClose={() => setPickerOpen(false)}
+            onSelectVolume={(path) => onChange({ ...s, volume_path: path })}
+            onSelectSmb={(share, relPath) =>
+              onChange({ ...s, smb_share: share, smb_base_path: relPath })
+            }
+          />
 
           <div className={`grid grid-cols-1 ${hideInstanceSelector ? 'md:grid-cols-2' : 'md:grid-cols-3'} gap-2`}>
             <input

@@ -103,6 +103,19 @@ export const api = {
     }),
   testExternalSource: (source: ExternalSourceConfig) =>
     request<any>('/api/external/test', { method: 'POST', body: JSON.stringify(source) }),
+  browseExternalLocation: (payload: {
+    source_type: 'smb' | 'volume';
+    source_id?: string;
+    smb_host?: string;
+    smb_port?: number;
+    smb_username?: string;
+    smb_password?: string;
+    smb_share?: string;
+    rel_path?: string;
+    volume_path?: string;
+  }) =>
+    request<any>('/api/external/browse', { method: 'POST', body: JSON.stringify(payload) }),
+  pickMacosFolder: () => request<{ ok: boolean; cancelled: boolean; path: string }>('/api/external/pick-folder', { method: 'POST' }),
   getExternalTree: (sourceId: string, relPath = '') =>
     request<any[]>(`/api/external/tree?source_id=${encodeURIComponent(sourceId)}&rel_path=${encodeURIComponent(relPath)}`),
   scanExternal: (params: Record<string, string | number>) => {

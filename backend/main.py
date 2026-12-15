@@ -38,7 +38,13 @@ from backend.config import (
     resolve_conversion_age_days,
 )
 from backend.database import Database
-from backend.external_source import get_storage_backend, scan_external_candidates
+from backend.external_source import (
+    browse_smb_directory,
+    browse_volume_directory,
+    get_storage_backend,
+    pick_macos_folder,
+    scan_external_candidates,
+)
 from backend.immich_client import ImmichClient, classify_internal_candidates
 from backend.load_guard import LoadGuard
 from backend.media_engine import (
@@ -666,6 +672,49 @@ def test_external_source(source: ExternalSourceConfig) -> dict[str, Any]:
         info = backend.test_connection()
         tree = backend.list_tree(max_depth=2)
         return {**info, "tree": tree}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class ExternalBrowseRequest(BaseModel):
+    source_type: str = "smb"
+    source_id: str = ""
+    smb_host: str = ""
+    smb_port: int = 445
+    smb_username: str = ""
+    smb_password: str = ""
+    smb_share: str = ""
+    rel_path: str = ""
+    volume_path: str = ""
+
+
+@app.post("/api/external/browse")
+def browse_external_location(req: ExternalBrowseRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    password = req.smb_password
+    if password.startswith("••••") and req.source_id:
+        prev = next((s for s in rt.cfg_mgr.get().external_sources if s.id == req.source_id), None)
+        if prev:
+            password = prev.smb_password
+    try:
+        if req.source_type == "smb":
+            return browse_smb_directory(
+                host=req.smb_host,
+                port=req.smb_port,
+                username=req.smb_username,
+                password=password,
+                share=req.smb_share,
+                rel_path=req.rel_path,
+            )
+        return browse_volume_directory(path=req.volume_path)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/external/pick-folder")
+def pick_external_folder() -> dict[str, Any]:
+    try:
+        return pick_macos_folder()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

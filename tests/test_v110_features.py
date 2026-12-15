@@ -306,3 +306,36 @@ def test_per_instance_profile_resolution() -> None:
     custom_age_prof = fallback.model_copy(update={"conversion_age_days": 180})
     assert resolve_conversion_age_days(365, custom_age_prof) == 180
     assert resolve_conversion_age_days(365, custom_age_prof, override_days=90) == 90
+
+
+def test_smb_share_enum_ndr_parser_and_volume_browser(tmp_path: Path) -> None:
+    import struct
+
+    from backend.external_source import (
+        _ndr_encode_wstring,
+        _parse_netr_share_enum_stub,
+        browse_volume_directory,
+    )
+
+    # Build valid MS-SRVS NetrShareEnum Level 1 stub containing Photos (Disk), ADMIN$ (Special Disk), IPC$ (IPC)
+    stub = bytearray()
+    stub += struct.pack("<IIIIII", 1, 1, 0x00020000, 3, 0x00020004, 3)
+    # 3 SHARE_INFO_1 entries: (netname_ptr, type, remark_ptr)
+    stub += struct.pack("<III", 0x00020008, 0x00000000, 0x0002000C)  # Photos
+    stub += struct.pack("<III", 0x00020010, 0x80000000, 0)           # ADMIN$
+    stub += struct.pack("<III", 0x00020014, 0x80000003, 0)           # IPC$
+    # Deferred strings in exact order of non-zero pointers
+    stub += _ndr_encode_wstring("Photos")
+    stub += _ndr_encode_wstring("Family Share")
+    stub += _ndr_encode_wstring("ADMIN$")
+    stub += _ndr_encode_wstring("IPC$")
+
+    shares = _parse_netr_share_enum_stub(bytes(stub))
+    assert shares == [{"name": "Photos", "remark": "Family Share", "hidden": False}]
+
+    sub_a = tmp_path / "Photos"
+    sub_a.mkdir()
+    (tmp_path / ".hidden").mkdir()
+    res = browse_volume_directory(str(tmp_path))
+    assert res["path"] == str(tmp_path.resolve())
+    assert [e["name"] for e in res["entries"]] == ["Photos"]

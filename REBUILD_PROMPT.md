@@ -57,6 +57,7 @@ ImmichSlim/
 │           ├── ProcessingStudioTab.tsx
 │           ├── MetadataInspectorTab.tsx
 │           ├── SettingsTab.tsx
+│           ├── FolderPickerModal.tsx
 │           ├── ProfileOptionsEditor.tsx
 │           ├── HistoryTab.tsx
 │           ├── LiveStripConfirmModal.tsx

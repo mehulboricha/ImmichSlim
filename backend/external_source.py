@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import os
+import platform
 import posixpath
 import shutil
+import struct
+import subprocess
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -410,6 +414,281 @@ def get_storage_backend(cfg: ExternalSourceConfig) -> StorageBackend:
     if cfg.source_type == "smb":
         return SmbBackend(cfg)
     return VolumeBackend(cfg.volume_path)
+
+
+def _ndr_encode_wstring(text: str) -> bytes:
+    raw = (text + "\x00").encode("utf-16-le")
+    char_count = len(raw) // 2
+    pad_len = (-len(raw)) % 4
+    return struct.pack("<III", char_count, 0, char_count) + raw + (b"\x00" * pad_len)
+
+
+def _ndr_read_wstring(buf: bytes, offset: int) -> tuple[str, int]:
+    if offset + 12 > len(buf):
+        raise ValueError("Truncated NDR string header")
+    _max_c, _off_c, actual_c = struct.unpack_from("<III", buf, offset)
+    offset += 12
+    byte_len = actual_c * 2
+    if offset + byte_len > len(buf):
+        raise ValueError("Truncated NDR string payload")
+    raw = buf[offset : offset + byte_len]
+    offset += byte_len
+    pad_len = (-byte_len) % 4
+    offset += pad_len
+    return raw.decode("utf-16-le", errors="replace").rstrip("\x00"), offset
+
+
+def _parse_netr_share_enum_stub(stub: bytes) -> list[dict[str, Any]]:
+    """Parse MS-SRVS NetrShareEnum Level 1 response NDR stub into share dicts."""
+    if len(stub) < 20:
+        raise ValueError("SMB NetrShareEnum response too short")
+    _level, _switch, container_ptr, entries_read, buf_ptr = struct.unpack_from("<IIIII", stub, 0)
+    pos = 20
+    if not container_ptr or not buf_ptr or entries_read == 0:
+        return []
+    if pos + 4 > len(stub):
+        raise ValueError("Missing conformant array count in NetrShareEnum response")
+    (max_count,) = struct.unpack_from("<I", stub, pos)
+    pos += 4
+    count = min(entries_read, max_count)
+    rows: list[tuple[int, int, int]] = []
+    for _ in range(count):
+        if pos + 12 > len(stub):
+            break
+        rows.append(struct.unpack_from("<III", stub, pos))
+        pos += 12
+
+    shares: list[dict[str, Any]] = []
+    for netname_ptr, stype, remark_ptr in rows:
+        name = ""
+        remark = ""
+        if netname_ptr:
+            name, pos = _ndr_read_wstring(stub, pos)
+        if remark_ptr:
+            remark, pos = _ndr_read_wstring(stub, pos)
+        base_type = stype & 0x0FFFFFFF
+        if base_type == 0 and name:  # STYPE_DISKTREE
+            shares.append(
+                {
+                    "name": name,
+                    "remark": remark,
+                    "hidden": name.endswith("$"),
+                }
+            )
+    non_hidden = [s for s in shares if not s["hidden"]]
+    return non_hidden if non_hidden else shares
+
+
+def list_smb_shares(
+    host: str,
+    port: int = 445,
+    username: str = "",
+    password: str = "",
+) -> list[dict[str, Any]]:
+    """Enumerate visible disk shares on an SMB server over IPC$\\srvsvc."""
+    clean_host = host.strip()
+    if not clean_host:
+        raise ValueError("SMB host / address is required")
+
+    from smbprotocol.connection import Connection
+    from smbprotocol.open import (
+        CreateDisposition,
+        CreateOptions,
+        FileAttributes,
+        FilePipePrinterAccessMask,
+        ImpersonationLevel,
+        Open,
+        ShareAccess,
+    )
+    from smbprotocol.session import Session
+    from smbprotocol.tree import TreeConnect
+
+    conn = Connection(uuid.uuid4(), clean_host, port)
+    conn.connect(timeout=10)
+    try:
+        sess = Session(conn, username or None, password or None)
+        sess.connect()
+        try:
+            tree = TreeConnect(sess, f"\\\\{clean_host}\\IPC$")
+            tree.connect()
+            try:
+                pipe = Open(tree, "srvsvc")
+                pipe.create(
+                    ImpersonationLevel.Impersonation,
+                    FilePipePrinterAccessMask.GENERIC_READ | FilePipePrinterAccessMask.GENERIC_WRITE,
+                    FileAttributes.FILE_ATTRIBUTE_NORMAL,
+                    ShareAccess.FILE_SHARE_READ | ShareAccess.FILE_SHARE_WRITE,
+                    CreateDisposition.FILE_OPEN,
+                    CreateOptions.FILE_NON_DIRECTORY_FILE,
+                )
+                try:
+                    srvsvc_uuid = uuid.UUID("4b324fc8-1670-01d3-1278-5a47bf6ee188").bytes_le
+                    ndr_uuid = uuid.UUID("8a885d04-1ceb-11c9-9fe8-08002b104860").bytes_le
+                    bind_body = (
+                        struct.pack("<HHIB3s", 4280, 4280, 0, 1, b"\x00\x00\x00")
+                        + struct.pack("<HBB", 0, 1, 0)
+                        + srvsvc_uuid
+                        + struct.pack("<HH", 3, 0)
+                        + ndr_uuid
+                        + struct.pack("<HH", 2, 0)
+                    )
+                    bind_hdr = struct.pack(
+                        "<BBBBIHHI",
+                        5,
+                        0,
+                        11,
+                        0x03,
+                        0x00000010,
+                        16 + len(bind_body),
+                        0,
+                        1,
+                    )
+                    pipe.write(bind_hdr + bind_body, 0)
+                    bind_ack = pipe.read(0, 4096)
+                    if len(bind_ack) < 16 or bind_ack[2] != 12:
+                        raise RuntimeError("SMB SRVSVC bind rejected by server")
+
+                    # NetrShareEnum Level 1 (opnum=15)
+                    stub = (
+                        struct.pack("<I", 0x00020000)
+                        + _ndr_encode_wstring(f"\\\\{clean_host}")
+                        + struct.pack("<IIIII", 1, 1, 0x00020004, 0, 0)
+                        + struct.pack("<II", 0xFFFFFFFF, 0)
+                    )
+                    req_ext = struct.pack("<IHH", len(stub), 0, 15)
+                    req_hdr = struct.pack(
+                        "<BBBBIHHI",
+                        5,
+                        0,
+                        0,
+                        0x03,
+                        0x00000010,
+                        16 + len(req_ext) + len(stub),
+                        0,
+                        2,
+                    )
+                    pipe.write(req_hdr + req_ext + stub, 0)
+
+                    resp_stub_chunks: list[bytes] = []
+                    while True:
+                        pdu = pipe.read(0, 65536)
+                        if len(pdu) < 24:
+                            raise RuntimeError("Truncated SMB NetrShareEnum response")
+                        ptype = pdu[2]
+                        pfc_flags = pdu[3]
+                        if ptype == 3:
+                            raise RuntimeError("SMB SRVSVC share enumeration fault returned by server")
+                        resp_stub_chunks.append(pdu[24:])
+                        if pfc_flags & 0x02:  # PFC_LAST_FRAG
+                            break
+                    return _parse_netr_share_enum_stub(b"".join(resp_stub_chunks))
+                finally:
+                    pipe.close()
+            finally:
+                tree.disconnect()
+        finally:
+            sess.disconnect()
+    finally:
+        conn.disconnect()
+
+
+def browse_smb_directory(
+    host: str,
+    port: int = 445,
+    username: str = "",
+    password: str = "",
+    share: str = "",
+    rel_path: str = "",
+) -> dict[str, Any]:
+    """Browse SMB shares (when share is empty) or subdirectories inside a share."""
+    clean_host = host.strip()
+    clean_share = share.strip().strip("/\\")
+    clean_rel = rel_path.strip("/\\").replace("\\", "/")
+
+    if not clean_share:
+        shares = list_smb_shares(clean_host, port=port, username=username, password=password)
+        return {
+            "kind": "shares",
+            "host": clean_host,
+            "share": "",
+            "rel_path": "",
+            "entries": [{"name": s["name"], "remark": s.get("remark", ""), "rel_path": ""} for s in shares],
+        }
+
+    import smbclient
+
+    smbclient.register_session(
+        clean_host,
+        username=username or None,
+        password=password or None,
+        port=port,
+    )
+    parts = [clean_host, clean_share]
+    if clean_rel:
+        parts.append(clean_rel.replace("/", "\\"))
+    unc = "\\\\" + "\\".join(parts)
+    folders: list[dict[str, Any]] = []
+    for entry in sorted(smbclient.scandir(unc), key=lambda e: e.name.lower()):
+        if not entry.is_dir() or entry.name.startswith(".") or entry.name.startswith("._"):
+            continue
+        child_rel = posixpath.join(clean_rel, entry.name) if clean_rel else entry.name
+        folders.append({"name": entry.name, "rel_path": child_rel})
+    return {
+        "kind": "folders",
+        "host": clean_host,
+        "share": clean_share,
+        "rel_path": clean_rel,
+        "entries": folders,
+    }
+
+
+def browse_volume_directory(path: str = "") -> dict[str, Any]:
+    """Browse local or mounted directories (defaulting to /Volumes on macOS)."""
+    is_mac = platform.system() == "Darwin"
+    default_root = Path("/Volumes") if (is_mac and Path("/Volumes").exists()) else Path.home()
+    target = Path(path).expanduser().resolve() if path.strip() else default_root.resolve()
+    if not target.exists() or not target.is_dir():
+        raise FileNotFoundError(f"Directory does not exist: {target}")
+
+    volumes: list[str] = []
+    if is_mac and Path("/Volumes").exists():
+        for vp in sorted(Path("/Volumes").iterdir(), key=lambda p: p.name.lower()):
+            if vp.is_dir() and not vp.name.startswith("."):
+                volumes.append(str(vp))
+
+    entries: list[dict[str, Any]] = []
+    for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
+        if entry.name.startswith("."):
+            continue
+        try:
+            if entry.is_dir():
+                entries.append({"name": entry.name, "path": str(entry)})
+        except OSError:
+            continue
+
+    parent = str(target.parent) if target.parent != target else ""
+    return {
+        "kind": "folders",
+        "path": str(target),
+        "parent": parent,
+        "volumes": volumes,
+        "entries": entries,
+    }
+
+
+def pick_macos_folder(prompt: str = "Select External Media Folder") -> dict[str, Any]:
+    """Open native macOS Finder folder chooser dialog via AppleScript."""
+    if platform.system() != "Darwin":
+        raise RuntimeError("Native Finder picker is only supported on macOS")
+    script = f'POSIX path of (choose folder with prompt "{prompt}")'
+    res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=120)
+    if res.returncode != 0:
+        err = (res.stderr or "").strip()
+        if "-128" in err or "User canceled" in err:
+            return {"ok": False, "cancelled": True, "path": ""}
+        raise RuntimeError(err or "Finder folder selection failed")
+    picked = res.stdout.strip().rstrip("/") or "/"
+    return {"ok": True, "cancelled": False, "path": picked}
 
 
 def _determine_file_age_days(
