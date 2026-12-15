@@ -6,6 +6,7 @@ All notable changes to **ImmichSlim** are documented in this file.
 
 ### Added
 - **Built-In Session Authentication (`backend/auth.py`, `LoginScreen.tsx`, `SettingsTab.tsx`):** Protects all `/api/*` endpoints and `/ws/events` with salted PBKDF2-HMAC-SHA256 password hashing and HttpOnly HMAC-SHA256 session cookies. Default credentials are `ImmichSlim` / `ImmichSlim`, with in-UI credential rotation, logout, default-password security banner, and optional disable toggle in **Settings -> Account & Security**.
+- **Setup Script `libavif` (`scripts/setup.sh`):** Added `libavif` (`avifenc`) to Homebrew setup checks for hardware/CLI AVIF encoding alongside Pillow AVIF fallback.
 - **Always-Skip Suffixes & Smart Pre-Skip (`backend/config.py`, `backend/media_engine.py`):** Always skips already-optimized videos ending in `_h265` (plus `_av1`, `_h264`, `_hevc`, configurable) regardless of active profile, skips assets with `deviceId == "ImmichSlim"`, and supports optional codec/resolution/bitrate pre-skipping (`should_skip_video_smart`).
 - **One-Click Batch Rollback / Undo Job (`backend/pipeline.py`, `backend/main.py`, `HistoryTab.tsx`):** Reverses completed real jobs—restoring originals from Immich Trash or `_ImmichSlim_Trash` and trashing/quarantining converted replacements.
 - **Visual Before/After Quality Preview + SSIM/PSNR (`backend/media_engine.py`, `MetadataInspectorTab.tsx`):** Interactive split-slider preview with live SSIM and PSNR metrics computed in isolated `./.temp` scope.

@@ -12,7 +12,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     echo "Error: Homebrew is required on macOS. Install from https://brew.sh"
     exit 1
   fi
-  for pkg in ffmpeg exiftool node python; do
+  for pkg in ffmpeg exiftool libavif node python; do
     if ! brew list "$pkg" >/dev/null 2>&1 && ! command -v "$pkg" >/dev/null 2>&1; then
       echo "Installing $pkg via Homebrew..."
       brew install "$pkg"

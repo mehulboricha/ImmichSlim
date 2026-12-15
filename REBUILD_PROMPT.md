@@ -61,7 +61,7 @@ ImmichSlim/
 │           ├── LiveStripConfirmModal.tsx
 │           └── LoginScreen.tsx       # Built-in authentication screen (default ImmichSlim / ImmichSlim)
 ├── scripts/
-│   ├── setup.sh                      # Installs Homebrew deps (ffmpeg, exiftool, node, python), creates .venv (uv or venv), builds frontend
+│   ├── setup.sh                      # Installs Homebrew deps (ffmpeg, exiftool, libavif, node, python), creates .venv (uv or venv), builds frontend
 │   └── start.sh                      # Auto-runs setup if needed, launches uvicorn on 127.0.0.1:8765, opens browser
 ├── start.sh                          # Root convenience wrapper invoking scripts/start.sh
 ├── docs/
