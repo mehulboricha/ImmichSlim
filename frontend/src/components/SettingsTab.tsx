@@ -317,96 +317,71 @@ const ScopedProfileSelector: React.FC<ScopedProfileSelectorProps> = ({
   const selectedBaseProf = profiles.find((p) => p.id === (activeProfileId || 'immichslim_default')) || profiles[0];
   if (!selectedBaseProf) return null;
 
+  const effectiveProfile = profileOverride || selectedBaseProf;
+
+  const handleEditEffective = (nextProf: ConversionProfile) => {
+    onChange(activeProfileId || selectedBaseProf.id, {
+      ...nextProf,
+      id: `${scopeId}_custom`,
+      name: `${scopeLabel} Custom`,
+      builtin: false,
+      description: `Custom conversion rules for ${scopeLabel}`,
+    });
+  };
+
   return (
     <div className="space-y-4 text-xs">
       <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <label className="text-slate-400 block mb-1">
-            Conversion Profile for <strong>{scopeLabel}</strong>
+        <div className="space-y-1">
+          <label className="text-slate-400 block">
+            Base Conversion Profile for <strong>{scopeLabel}</strong>
           </label>
-          <select
-            value={activeProfileId || 'immichslim_default'}
-            onChange={(e) => {
-              const pid = e.target.value;
-              const nextBase = profiles.find((p) => p.id === pid);
-              const nextOv =
-                profileOverride && nextBase
-                  ? {
-                      ...structuredClone(nextBase),
-                      id: `${scopeId}_custom`,
-                      name: `${scopeLabel} Custom`,
-                      builtin: false,
-                    }
-                  : null;
-              onChange(pid, nextOv);
-            }}
-            className="input-field w-auto"
-          >
-            {profiles.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} {p.builtin ? '(Built-in)' : '(Custom)'}
-              </option>
-            ))}
-          </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={activeProfileId || 'immichslim_default'}
+              onChange={(e) => {
+                const pid = e.target.value;
+                onChange(pid, null);
+              }}
+              className="input-field w-auto"
+            >
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} {p.builtin ? '(Built-in)' : '(Custom)'}
+                </option>
+              ))}
+            </select>
+            {profileOverride ? (
+              <>
+                <span className="px-2.5 py-1 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 text-[11px] font-medium">
+                  Customized for {scopeLabel}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onChange(activeProfileId || selectedBaseProf.id, null)}
+                  className="btn-secondary text-xs"
+                >
+                  Reset to {selectedBaseProf.name} Defaults
+                </button>
+              </>
+            ) : (
+              <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-[11px]">
+                Using {selectedBaseProf.name} defaults (editing any option below customizes this target)
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-slate-400">{effectiveProfile.description || selectedBaseProf.description}</p>
         </div>
-
-        <label className="flex items-center gap-2 text-slate-200 cursor-pointer pb-2">
-          <input
-            type="checkbox"
-            checked={Boolean(profileOverride)}
-            onChange={(e) => {
-              if (e.target.checked) {
-                onChange(activeProfileId || selectedBaseProf.id, {
-                  ...structuredClone(selectedBaseProf),
-                  id: `${scopeId}_custom`,
-                  name: `${scopeLabel} Custom`,
-                  builtin: false,
-                  description: `Custom conversion rules for ${scopeLabel}`,
-                });
-              } else {
-                onChange(activeProfileId || selectedBaseProf.id, null);
-              }
-            }}
-          />
-          Customize Photo / Video / Live Photo settings exclusively for {scopeLabel}
-        </label>
       </div>
 
-      {!profileOverride ? (
-        <div className="rounded-xl bg-slate-900/50 border border-slate-800 p-4 flex flex-wrap gap-3 text-xs">
-          <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
-            Photos:{' '}
-            {selectedBaseProf.photo.enabled
-              ? `${selectedBaseProf.photo.target_format.toUpperCase()} Q${selectedBaseProf.photo.quality}`
-              : 'Disabled'}
-          </span>
-          <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
-            Videos:{' '}
-            {selectedBaseProf.video.enabled
-              ? `${selectedBaseProf.video.max_resolution} ${selectedBaseProf.video.target_codec.toUpperCase()} (${selectedBaseProf.video.encoder_engine})`
-              : 'Disabled'}
-          </span>
-          <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
-            HDR: {selectedBaseProf.video.hdr_mode === 'preserve_10bit' ? 'Preserve 10-bit' : 'Tone-map SDR'}
-          </span>
-          <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
-            Conversion Age: {selectedBaseProf.conversion_age_days ?? globalAgeDays}d
-          </span>
-          <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
-            Live Photos: {selectedBaseProf.live_photo.policy} ({selectedBaseProf.live_photo.age_mode})
-          </span>
-        </div>
-      ) : (
-        <div className="rounded-xl bg-slate-900/50 border border-indigo-500/30 p-4">
-          <ProfileOptionsEditor
-            profile={profileOverride}
-            globalAgeDays={globalAgeDays}
-            onChange={(nextProf) => onChange(activeProfileId || selectedBaseProf.id, nextProf)}
-            onRequireLiveConfirm={onRequireLiveConfirm}
-            defaultAdvancedOpen={true}
-          />
-        </div>
-      )}
+      <div className="rounded-xl bg-slate-900/40 border border-slate-800/90 p-4">
+        <ProfileOptionsEditor
+          profile={effectiveProfile}
+          globalAgeDays={globalAgeDays}
+          onChange={handleEditEffective}
+          onRequireLiveConfirm={onRequireLiveConfirm}
+        />
+      </div>
     </div>
   );
 };
