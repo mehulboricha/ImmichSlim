@@ -27,6 +27,7 @@ interface ExternalLibraryTabProps {
     sourceName: string;
   }) => void;
   onRequireLiveConfirm: (action: () => void) => void;
+  onVisualCompare?: (item: CandidateItem, profileId: string) => void;
 }
 
 export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
@@ -37,6 +38,7 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
   onToggleExclusion,
   onStartJob,
   onRequireLiveConfirm,
+  onVisualCompare,
 }) => {
   const [selectedSourceId, setSelectedSourceId] = useState(sources[0]?.id || 'all');
   const [mediaFilter, setMediaFilter] = useState('all');
@@ -50,9 +52,26 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
   const [errors, setErrors] = useState<any[]>([]);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashItems, setTrashItems] = useState<any[]>([]);
+  const [trashBytes, setTrashBytes] = useState(0);
+  const [trashMsg, setTrashMsg] = useState('');
 
   const activeSource = sources.find((s) => s.id === selectedSourceId) || sources[0];
   const selectedProfile = profiles.find((p) => p.id === profileId) || profiles[0];
+
+  const loadTrash = async () => {
+    if (!activeSource) return;
+    setTrashMsg('');
+    try {
+      const res = await api.listExternalTrash(activeSource.id);
+      setTrashItems(res.items || []);
+      setTrashBytes(res.total_bytes || 0);
+      setTrashOpen(true);
+    } catch (err: any) {
+      setTrashMsg(`Failed to read _ImmichSlim_Trash: ${err.message}`);
+    }
+  };
 
   const handleLoadTree = async () => {
     if (!activeSource) return;
@@ -149,6 +168,10 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
 
           <button onClick={handleLoadTree} className="btn-secondary">
             <FolderTree className="w-3.5 h-3.5" /> Browse Folders
+          </button>
+
+          <button onClick={loadTrash} disabled={!activeSource} className="btn-secondary">
+            Review _ImmichSlim_Trash
           </button>
 
           <button onClick={handleScan} disabled={loading} className="btn-primary">
@@ -268,6 +291,71 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
         </div>
       )}
 
+      {trashOpen && activeSource && (
+        <div className="glass-card p-4 space-y-3 border-amber-500/30">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div>
+              <strong className="text-white">_ImmichSlim_Trash Manager ({activeSource.name})</strong> ·{' '}
+              <span className="text-amber-300">
+                {trashItems.length} files · {formatBytes(trashBytes)}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={async () => {
+                  const res = await api.purgeExternalTrash(activeSource.id, 30);
+                  setTrashMsg(`Purged ${res.deleted_files} files older than 30 days (${formatBytes(res.freed_bytes)} freed)`);
+                  await loadTrash();
+                }}
+                className="btn-secondary text-amber-300 py-1 px-2.5 text-xs"
+              >
+                Purge &gt; 30 Days
+              </button>
+              <button
+                onClick={async () => {
+                  const res = await api.purgeExternalTrash(activeSource.id, null);
+                  setTrashMsg(`Purged all ${res.deleted_files} files (${formatBytes(res.freed_bytes)} freed)`);
+                  await loadTrash();
+                }}
+                className="btn-secondary text-rose-300 py-1 px-2.5 text-xs"
+              >
+                Empty Trash
+              </button>
+              <button onClick={() => setTrashOpen(false)} className="text-slate-400 hover:text-white text-xs">
+                Close
+              </button>
+            </div>
+          </div>
+          {trashMsg && <p className="text-xs text-emerald-300">{trashMsg}</p>}
+          {trashItems.length === 0 ? (
+            <p className="text-xs text-slate-500">_ImmichSlim_Trash is empty.</p>
+          ) : (
+            <div className="max-h-48 overflow-y-auto divide-y divide-slate-800 text-xs">
+              {trashItems.slice(0, 100).map((t) => (
+                <div key={t.rel_path} className="py-1.5 flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] text-slate-300 truncate">{t.rel_path}</span>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span className="text-slate-400">
+                      {t.age_days}d · {formatBytes(t.size_bytes)}
+                    </span>
+                    <button
+                      onClick={async () => {
+                        await api.restoreExternalTrash(activeSource.id, [t.rel_path]);
+                        setTrashMsg(`Restored ${t.rel_path}`);
+                        await loadTrash();
+                      }}
+                      className="text-cyan-300 hover:underline"
+                    >
+                      Restore
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {errors.length > 0 && (
         <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
           {errors.map((e, i) => (
@@ -376,6 +464,14 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
                       </span>
                     ) : (
                       <span className="text-slate-500">—</span>
+                    )}
+                    {onVisualCompare && (
+                      <button
+                        onClick={() => onVisualCompare(c, profileId)}
+                        className="ml-2 text-[11px] text-indigo-300 hover:underline"
+                      >
+                        Visual Test
+                      </button>
                     )}
                   </td>
                 </tr>

@@ -38,6 +38,9 @@ export interface VideoOptions {
   stereo_downmix: boolean;
   suffix_mode: 'codec_dynamic' | 'custom' | 'none';
   custom_suffix: string;
+  skip_optimized_suffixes: string[];
+  skip_if_already_target_codec: boolean;
+  skip_if_max_bitrate_mbps: number | null;
 }
 
 export interface LivePhotoOptions {
@@ -46,6 +49,7 @@ export interface LivePhotoOptions {
   custom_age_days: number;
   external_max_duration_sec: number;
   paired_still_extensions: string[];
+  include_android_motion_photos: boolean;
   strip_confirmed: boolean;
 }
 
@@ -98,6 +102,8 @@ export interface LoadGuardConfig {
   ssh_password: string;
   max_load_threshold: number;
   poll_interval_sec: number;
+  check_immich_jobs: boolean;
+  max_immich_queued_jobs: number;
 }
 
 export interface RootConfig {
@@ -114,6 +120,9 @@ export interface RootConfig {
     video_workers: number;
     min_savings_percent: number;
     global_age_days: number;
+    prevent_mac_sleep: boolean;
+    pause_on_low_battery: boolean;
+    min_battery_percent: number;
   };
   load_guard: LoadGuardConfig;
   immich_users: ImmichUserConfig[];
@@ -173,6 +182,7 @@ export interface PipelineState {
   workers: WorkerState[];
   temp?: TempStats;
   load?: LoadReading;
+  report?: Record<string, any>;
 }
 
 export interface CandidateItem {
@@ -188,6 +198,7 @@ export interface CandidateItem {
   age_days: number;
   size_bytes: number;
   is_live_photo: boolean;
+  is_android_motion_photo?: boolean;
   live_photo_video_id?: string;
   live_photo_video_size?: number;
   live_verified?: boolean;
@@ -198,6 +209,9 @@ export interface CandidateItem {
   eligible_live_strip: boolean;
   eligible_convert: boolean;
   is_hdr?: boolean;
+  is_stacked?: boolean;
+  has_sidecar?: boolean;
+  rating?: number | null;
   camera?: string;
 }
 

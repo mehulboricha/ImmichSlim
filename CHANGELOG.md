@@ -2,6 +2,19 @@
 
 All notable changes to **ImmichSlim** are documented in this file.
 
+## [1.1.0] - 2026-12-16
+
+### Added
+- **Always-Skip Suffixes & Smart Pre-Skip (`backend/config.py`, `backend/media_engine.py`):** Always skips already-optimized videos ending in `_h265` (plus `_av1`, `_h264`, `_hevc`, configurable) regardless of active profile, skips assets with `deviceId == "ImmichSlim"`, and supports optional codec/resolution/bitrate pre-skipping (`should_skip_video_smart`).
+- **One-Click Batch Rollback / Undo Job (`backend/pipeline.py`, `backend/main.py`, `HistoryTab.tsx`):** Reverses completed real jobs—restoring originals from Immich Trash or `_ImmichSlim_Trash` and trashing/quarantining converted replacements.
+- **Visual Before/After Quality Preview + SSIM/PSNR (`backend/media_engine.py`, `MetadataInspectorTab.tsx`):** Interactive split-slider preview with live SSIM and PSNR metrics computed in isolated `./.temp` scope.
+- **macOS Sleep & Power Guard (`backend/power_guard.py`):** Automatically keeps macOS awake during active batches via `caffeinate -dimsu` and optionally pauses if MacBook battery drops below a configurable threshold.
+- **Android Motion Photo Stripping (`backend/motion_photo.py`):** Detects and strips trailing embedded MP4s from `.MP.jpg` / `MVIMG*.jpg` Motion Photos (clearing `GCamera` XMP tags while preserving EXIF/GPS/dates) in both Internal and External modes.
+- **External `_ImmichSlim_Trash` Review & Retention Manager (`backend/external_source.py`, `ExternalLibraryTab.tsx`):** Browse `_ImmichSlim_Trash`, restore individual files, or purge files older than 30 days.
+- **Immich Rating, Stack & Sidecar Awareness (`backend/immich_client.py`):** Preserves `rating`, re-links `stack` groups on replacement, supports `sidecarData` uploads, and surfaces `STACK` / `XMP` / `★` badges.
+- **Immich Server Job-Queue Guard (`backend/load_guard.py`):** Optional `GET /api/jobs` queue depth check alongside HTTP/SSH host load polling.
+- **Rich Dry-Run Simulation Report (`backend/database.py`, `ProcessingStudioTab.tsx`):** Category breakdown (Photos, SDR Videos, 10-bit HDR Videos, iOS Live, Android Motion, Skipped/Failed) and estimated wall-clock runtime using historical `avg_encoding_fps`.
+
 ## [1.0.0] - 2026-12-16
 
 ### Added

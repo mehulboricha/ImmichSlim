@@ -78,22 +78,26 @@ export default function App() {
   const [pipeline, setPipeline] = useState<PipelineState>(DEFAULT_PIPELINE);
   const [logs, setLogs] = useState<{ ts: string; level: string; message: string }[]>([]);
   const [loadSamples, setLoadSamples] = useState<any[]>([]);
+  const [jobs, setJobs] = useState<any[]>([]);
+  const [visualTarget, setVisualTarget] = useState<{ item: CandidateItem; profileId: string } | null>(null);
   const [liveConfirmAction, setLiveConfirmAction] = useState<(() => void) | null>(null);
 
   const loadAll = useCallback(async () => {
     try {
-      const [cfgRes, preRes, dashRes, histRes, loadRes] = await Promise.all([
+      const [cfgRes, preRes, dashRes, histRes, loadRes, jobsRes] = await Promise.all([
         api.getConfig(),
         api.getPreflight(),
         api.getDashboardStats(),
         api.getHistory({ limit: '300' }),
         api.getLoadStatus(),
+        api.listJobs(25),
       ]);
       setConfig(cfgRes.config);
       setProfiles(cfgRes.profiles);
       setPreflight(preRes);
       setStats(dashRes);
       setHistory(histRes);
+      setJobs(jobsRes || []);
       setLoadSamples(loadRes.samples || []);
       setPipeline((p) => ({
         ...p,
@@ -239,6 +243,10 @@ export default function App() {
               dryRun={config.app.dry_run}
               onStartJob={(opts) => handleStartJob('internal', opts)}
               onRequireLiveConfirm={(cb) => setLiveConfirmAction(() => cb)}
+              onVisualCompare={(item, profileId) => {
+                setVisualTarget({ item, profileId });
+                setActiveTab('inspector');
+              }}
             />
           )}
 
@@ -264,6 +272,10 @@ export default function App() {
               }}
               onStartJob={(opts) => handleStartJob('external', opts)}
               onRequireLiveConfirm={(cb) => setLiveConfirmAction(() => cb)}
+              onVisualCompare={(item, profileId) => {
+                setVisualTarget({ item, profileId });
+                setActiveTab('inspector');
+              }}
             />
           )}
 
@@ -276,7 +288,9 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'inspector' && <MetadataInspectorTab history={history} />}
+          {activeTab === 'inspector' && (
+            <MetadataInspectorTab history={history} visualTarget={visualTarget} />
+          )}
 
           {activeTab === 'settings' && (
             <SettingsTab
@@ -301,6 +315,7 @@ export default function App() {
           {activeTab === 'history' && (
             <HistoryTab
               history={history}
+              jobs={jobs}
               users={config.immich_users}
               onRefresh={loadAll}
               onRetryFailed={async (failed) => {

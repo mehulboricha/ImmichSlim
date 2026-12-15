@@ -70,6 +70,11 @@ class VideoConversionOptions(BaseModel):
     stereo_downmix: bool = False
     suffix_mode: Literal["codec_dynamic", "custom", "none"] = "codec_dynamic"
     custom_suffix: str = "_opt"
+    skip_optimized_suffixes: list[str] = Field(
+        default_factory=lambda: ["_h265", "_av1", "_h264", "_hevc"]
+    )
+    skip_if_already_target_codec: bool = False
+    skip_if_max_bitrate_mbps: float | None = Field(default=None, ge=0.5, le=200.0)
 
 
 class LivePhotoOptions(BaseModel):
@@ -80,6 +85,7 @@ class LivePhotoOptions(BaseModel):
     paired_still_extensions: list[str] = Field(
         default_factory=lambda: [".heic", ".heif", ".jpg", ".jpeg"]
     )
+    include_android_motion_photos: bool = True
     strip_confirmed: bool = False
 
 
@@ -206,6 +212,9 @@ class PerformanceConfig(BaseModel):
     video_workers: int = Field(default=2, ge=1, le=8)
     min_savings_percent: float = Field(default=10.0, ge=0.0, le=95.0)
     global_age_days: int = Field(default=365, ge=0, le=36500)
+    prevent_mac_sleep: bool = True
+    pause_on_low_battery: bool = False
+    min_battery_percent: int = Field(default=25, ge=5, le=95)
 
 
 class LoadGuardConfig(BaseModel):
@@ -219,6 +228,8 @@ class LoadGuardConfig(BaseModel):
     ssh_password: str = ""
     max_load_threshold: float = Field(default=8.0, ge=0.5, le=128.0)
     poll_interval_sec: int = Field(default=10, ge=2, le=300)
+    check_immich_jobs: bool = False
+    max_immich_queued_jobs: int = Field(default=50, ge=1, le=5000)
 
 
 class ImmichUserConfig(BaseModel):
@@ -309,12 +320,15 @@ def get_video_suffix(video_opts: VideoConversionOptions) -> str:
 
 
 def video_already_has_target_suffix(filename: str, video_opts: VideoConversionOptions) -> bool:
-    """Check whether a video's stem already ends with the target suffix (case-insensitive)."""
+    """Check whether a video's stem ends with the target suffix or any known optimized suffix (e.g. _h265)."""
+    stem_lower = Path(filename).stem.lower()
     suffix = get_video_suffix(video_opts)
-    if not suffix:
-        return False
-    stem = Path(filename).stem
-    return stem.lower().endswith(suffix.lower())
+    if suffix and stem_lower.endswith(suffix.lower()):
+        return True
+    for known in video_opts.skip_optimized_suffixes:
+        if known and stem_lower.endswith(known.strip().lower()):
+            return True
+    return False
 
 
 def build_output_filename(

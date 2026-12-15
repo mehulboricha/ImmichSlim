@@ -25,6 +25,7 @@ interface InternalLibraryTabProps {
     stripLiveOnly: boolean;
   }) => void;
   onRequireLiveConfirm: (action: () => void) => void;
+  onVisualCompare?: (item: CandidateItem, profileId: string) => void;
 }
 
 export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
@@ -34,6 +35,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   dryRun,
   onStartJob,
   onRequireLiveConfirm,
+  onVisualCompare,
 }) => {
   const [selectedUser, setSelectedUser] = useState('all');
   const [mediaFilter, setMediaFilter] = useState('all');
@@ -364,17 +366,42 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
                       LIVE · {formatBytes(c.live_photo_video_size || 0)} .MOV
                     </span>
                   )}
+                  {c.is_android_motion_photo && (
+                    <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-full bg-emerald-500/90 text-slate-950 text-[10px] font-bold">
+                      MOTION .MP.JPG
+                    </span>
+                  )}
                   {c.is_hdr && (
                     <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-cyan-500/90 text-slate-950 text-[10px] font-bold">
                       HDR
                     </span>
                   )}
+                  {(c.is_stacked || c.has_sidecar) && (
+                    <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-slate-950/80 text-indigo-300 text-[9px] font-semibold">
+                      {c.is_stacked ? 'STACK' : ''} {c.has_sidecar ? 'XMP' : ''}
+                    </span>
+                  )}
                 </div>
                 <div className="p-2.5 space-y-1">
                   <p className="text-xs font-medium text-slate-200 truncate">{c.filename}</p>
-                  <div className="flex justify-between text-[11px] text-slate-400">
-                    <span>{c.user_name}</span>
-                    <span>{formatBytes(c.size_bytes)}</span>
+                  <div className="flex justify-between items-center text-[11px] text-slate-400">
+                    <span>
+                      {c.user_name} {c.rating ? `· ★${c.rating}` : ''}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span>{formatBytes(c.size_bytes)}</span>
+                      {onVisualCompare && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onVisualCompare(c, profileId);
+                          }}
+                          className="text-[10px] text-indigo-300 hover:text-indigo-200 underline"
+                        >
+                          Test
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>

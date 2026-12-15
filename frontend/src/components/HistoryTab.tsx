@@ -5,6 +5,7 @@ import type { HistoryRecord, ImmichUserConfig } from '../types';
 
 interface HistoryTabProps {
   history: HistoryRecord[];
+  jobs: any[];
   users: ImmichUserConfig[];
   onRefresh: () => void;
   onRetryFailed: (failedRecords: HistoryRecord[]) => void;
@@ -12,6 +13,7 @@ interface HistoryTabProps {
 
 export const HistoryTab: React.FC<HistoryTabProps> = ({
   history,
+  jobs,
   users,
   onRefresh,
   onRetryFailed,
@@ -85,6 +87,59 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
       {restoreMsg && (
         <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-300">
           {restoreMsg}
+        </div>
+      )}
+
+      {/* Recent Jobs with One-Click Batch Rollback ("Undo Job") */}
+      {jobs.length > 0 && (
+        <div className="glass-card p-4 space-y-2">
+          <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
+            Recent Batches &amp; One-Click Rollback
+          </h3>
+          <div className="divide-y divide-slate-800/70 text-xs">
+            {jobs.slice(0, 8).map((j) => (
+              <div key={j.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="font-mono text-indigo-300">{j.id}</span>
+                  <span className="uppercase text-slate-400">{j.mode}</span>
+                  <span className="text-slate-300">
+                    {j.succeeded_items} ok · {j.skipped_items} skip · {j.failed_items} fail · saved{' '}
+                    <strong className="text-emerald-400">{formatBytes(j.bytes_saved)}</strong>
+                  </span>
+                  {j.dry_run ? (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px]">
+                      Dry-Run
+                    </span>
+                  ) : null}
+                  {j.undone ? (
+                    <span className="px-2 py-0.5 rounded-full bg-slate-700 text-slate-300 text-[10px]">
+                      Undone
+                    </span>
+                  ) : null}
+                </div>
+                {!j.dry_run && !j.undone && j.succeeded_items > 0 && (
+                  <button
+                    onClick={async () => {
+                      try {
+                        const res = await api.undoJob(j.id);
+                        setRestoreMsg(
+                          `Undid job ${j.id}: restored ${res.restored_count} original assets${
+                            res.errors.length ? ` (${res.errors.length} warnings)` : ''
+                          }`
+                        );
+                        onRefresh();
+                      } catch (err: any) {
+                        setRestoreMsg(`Undo failed: ${err.message}`);
+                      }
+                    }}
+                    className="btn-secondary py-1 px-2.5 text-[11px] text-amber-300"
+                  >
+                    <RotateCcw className="w-3 h-3" /> Undo Job
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

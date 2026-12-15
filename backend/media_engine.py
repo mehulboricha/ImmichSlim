@@ -837,5 +837,124 @@ def evaluate_profile_skip_reason(
     from backend.config import video_already_has_target_suffix
 
     if video_already_has_target_suffix(filename, profile.video):
-        return "Already contains target video suffix"
+        return "Already contains target/optimized video suffix (e.g. _h265)"
     return None
+
+
+def should_skip_video_smart(probe: MediaProbe, opts: VideoConversionOptions) -> str | None:
+    """Optional smart pre-skip based on target codec, resolution, and bitrate."""
+    if not opts.skip_if_already_target_codec:
+        return None
+    codec_map = {"h265": {"hevc", "h265"}, "av1": {"av1"}, "h264": {"h264", "avc1"}}
+    expected = codec_map.get(opts.target_codec, set())
+    if probe.codec_name.lower() not in expected:
+        return None
+
+    max_h = get_video_max_height(opts)
+    short_side = min(probe.width, probe.height) if (probe.width and probe.height) else 0
+    if max_h is not None and short_side > max_h:
+        return None
+
+    if opts.skip_if_max_bitrate_mbps is not None and probe.duration_sec > 0 and probe.size_bytes > 0:
+        mbps = (probe.size_bytes * 8.0) / (probe.duration_sec * 1_000_000.0)
+        if mbps > opts.skip_if_max_bitrate_mbps:
+            return None
+
+    return f"Smart skip: already {probe.codec_name} within target resolution/bitrate"
+
+
+def generate_visual_comparison(
+    src_path: Path,
+    dst_path: Path,
+    media_type: str,
+    work_dir: Path,
+    orig_probe: MediaProbe | None = None,
+) -> dict[str, Any]:
+    """Generate browser-safe before/after PNG previews + SSIM/PSNR quality metrics inside work_dir."""
+    import base64
+
+    caps = _ffmpeg_capabilities()
+    ffmpeg_bin = caps["ffmpeg"] or "ffmpeg"
+    orig_img = work_dir / "before_preview.png"
+    new_img = work_dir / "after_preview.png"
+
+    ssim_score: float | None = None
+    psnr_db: float | None = None
+
+    if media_type == "photo":
+        import pillow_heif
+        from PIL import Image, ImageOps
+
+        pillow_heif.register_heif_opener()
+        for p_in, p_out in ((src_path, orig_img), (dst_path, new_img)):
+            with Image.open(p_in) as im:
+                rgb = ImageOps.exif_transpose(im).convert("RGB")
+                rgb.thumbnail((960, 960), Image.Resampling.LANCZOS)
+                rgb.save(p_out, format="PNG")
+        # Ensure identical dimensions for ffmpeg SSIM/PSNR comparison
+        with Image.open(orig_img) as a, Image.open(new_img) as b:
+            if a.size != b.size:
+                b.resize(a.size, Image.Resampling.LANCZOS).save(new_img, format="PNG")
+    else:
+        op = orig_probe or probe_media(src_path)
+        seek_sec = max(0.0, op.duration_sec * 0.5) if op.duration_sec > 0.5 else 0.0
+        for p_in, p_out in ((src_path, orig_img), (dst_path, new_img)):
+            vf = "scale=960:-2:flags=lanczos,format=rgb24"
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-ss",
+                f"{seek_sec:.2f}",
+                "-i",
+                str(p_in),
+                "-frames:v",
+                "1",
+                "-vf",
+                vf,
+                str(p_out),
+            ]
+            subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=True)
+
+    # Compute SSIM & PSNR via ffmpeg
+    try:
+        cmp_cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-i",
+            str(orig_img),
+            "-i",
+            str(new_img),
+            "-lavfi",
+            "[1:v][0:v]scale2ref[dist][ref];[dist][ref]ssim;[dist][ref]psnr",
+            "-f",
+            "null",
+            "-",
+        ]
+        res = subprocess.run(cmp_cmd, capture_output=True, text=True, timeout=30)
+        combined = (res.stderr or "") + "\n" + (res.stdout or "")
+        m_ssim = re.search(r"All:([0-9.]+)", combined)
+        m_psnr = re.search(r"average:([0-9.]+|inf)", combined)
+        if m_ssim:
+            ssim_score = round(float(m_ssim.group(1)), 4)
+        if m_psnr:
+            psnr_db = 99.9 if m_psnr.group(1) == "inf" else round(float(m_psnr.group(1)), 2)
+    except Exception:
+        pass
+
+    before_b64 = base64.b64encode(orig_img.read_bytes()).decode("ascii") if orig_img.exists() else ""
+    after_b64 = base64.b64encode(new_img.read_bytes()).decode("ascii") if new_img.exists() else ""
+
+    orig_size = src_path.stat().st_size
+    new_size = dst_path.stat().st_size
+    savings_pct = ((orig_size - new_size) / orig_size * 100.0) if orig_size > 0 else 0.0
+
+    return {
+        "before_data_url": f"data:image/png;base64,{before_b64}" if before_b64 else "",
+        "after_data_url": f"data:image/png;base64,{after_b64}" if after_b64 else "",
+        "ssim": ssim_score,
+        "psnr_db": psnr_db,
+        "original_size": orig_size,
+        "new_size": new_size,
+        "savings_pct": round(savings_pct, 2),
+    }

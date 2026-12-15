@@ -152,8 +152,9 @@ class LoadGuard:
         cfg: LoadGuardConfig,
         stop_event: asyncio.Event | None = None,
         on_state_change: Callable[[bool, LoadReading], Awaitable[None]] | None = None,
+        immich_queue_fn: Callable[[], Awaitable[int]] | None = None,
     ) -> LoadReading:
-        """Block until server 1m load drops strictly below cfg.max_load_threshold."""
+        """Block until server 1m load drops strictly below threshold (and optional Immich queue < cap)."""
         if not cfg.enabled:
             return LoadReading(status="disabled", paused=False, method=cfg.method)
 
@@ -163,13 +164,26 @@ class LoadGuard:
                 return self.latest
 
             reading = await self.probe(cfg)
-            # If probe errored (e.g. unconfigured endpoint), do not deadlock forever unless load actually exceeds threshold
-            if reading.status == "error" or reading.load_1m is None:
+            queue_overloaded = False
+            if cfg.check_immich_jobs and immich_queue_fn is not None:
+                try:
+                    q_count = await immich_queue_fn()
+                    if q_count >= cfg.max_immich_queued_jobs:
+                        queue_overloaded = True
+                        reading.paused = True
+                        reading.status = "red"
+                        reading.error = f"Immich job queue: {q_count} >= {cfg.max_immich_queued_jobs}"
+                except Exception:
+                    pass
+
+            # If probe errored (e.g. unconfigured endpoint), do not deadlock forever unless queue/load exceeded
+            if (reading.status == "error" or reading.load_1m is None) and not queue_overloaded:
                 if was_paused and on_state_change:
                     await on_state_change(False, reading)
                 return reading
 
-            if reading.load_1m < cfg.max_load_threshold:
+            load_ok = reading.load_1m is None or reading.load_1m < cfg.max_load_threshold
+            if load_ok and not queue_overloaded:
                 if was_paused and on_state_change:
                     await on_state_change(False, reading)
                 return reading

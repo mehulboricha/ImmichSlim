@@ -29,9 +29,12 @@ from backend.media_engine import (
     convert_video,
     get_exiftool,
     probe_media,
+    should_skip_video_smart,
     summarize_metadata,
     verify_converted_media,
 )
+from backend.motion_photo import detect_android_motion_photo, strip_android_motion_photo
+from backend.power_guard import PowerGuard
 from backend.temp_manager import TempManager
 
 STAGES = [
@@ -85,6 +88,7 @@ class PipelineState:
     failed: int = 0
     bytes_saved: int = 0
     workers: dict[str, WorkerState] = field(default_factory=dict)
+    report: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -102,6 +106,7 @@ class PipelineState:
             "failed": self.failed,
             "bytes_saved": self.bytes_saved,
             "workers": [w.to_dict() for w in self.workers.values()],
+            "report": self.report,
         }
 
 
@@ -112,6 +117,7 @@ class PipelineManager:
         self.db = db
         self.temp_mgr = temp_mgr
         self.load_guard = load_guard
+        self.power_guard = PowerGuard()
         self.state = PipelineState()
         self.logs: deque[dict[str, Any]] = deque(maxlen=400)
         self._subscribers: set[asyncio.Queue[str]] = set()
@@ -235,13 +241,24 @@ class PipelineManager:
         ext_by_id = {e.id: e for e in cfg.external_sources}
         touched_ext_sources: set[str] = set()
 
+        if not dry_run:
+            if self.power_guard.start(cfg.performance.prevent_mac_sleep):
+                await self.log("info", "macOS caffeinate active — preventing system sleep during batch")
+
+        async def _immich_queue_count() -> int:
+            for u in cfg.immich_users:
+                if u.enabled and u.api_key:
+                    try:
+                        return await ImmichClient(u.server_url, u.api_key).get_queued_job_count()
+                    except Exception:
+                        continue
+            return 0
+
         async def _load_state_cb(is_paused: bool, reading: LoadReading) -> None:
             self.state.paused_by_load = is_paused
             if is_paused:
-                await self.log(
-                    "warn",
-                    f"Paused — Waiting for Server Load ({reading.load_1m} >= {cfg.load_guard.max_load_threshold})",
-                )
+                reason = reading.error or f"{reading.load_1m} >= {cfg.load_guard.max_load_threshold}"
+                await self.log("warn", f"Paused — Waiting for Server Load ({reason})")
             else:
                 await self.log(
                     "info",
@@ -268,12 +285,23 @@ class PipelineManager:
                 if not await self._wait_if_paused(worker):
                     return
 
+                # Optional macOS low-battery safety pause
+                while not dry_run:
+                    low_bat, bat_info = self.power_guard.is_low_battery(
+                        cfg.performance.pause_on_low_battery, cfg.performance.min_battery_percent
+                    )
+                    if not low_bat or self._stop_event.is_set():
+                        break
+                    worker.status = "paused_user"
+                    worker.stage = f"Paused — Low Battery ({bat_info.get('percent')}%)"
+                    await self.emit_state()
+                    await asyncio.sleep(15)
+
                 # Resume check (skip items already completed in a real run)
-                action_type = (
-                    "live_photo_strip"
-                    if (item.get("eligible_live_strip") and (profile.live_photo.policy == "strip" or strip_live_only))
-                    else ("video_convert" if item.get("media_type") == "video" else "photo_convert")
-                )
+                if item.get("eligible_live_strip") and (profile.live_photo.policy == "strip" or strip_live_only):
+                    action_type = "android_motion_strip" if item.get("is_android_motion_photo") else "live_photo_strip"
+                else:
+                    action_type = "video_convert" if item.get("media_type") == "video" else "photo_convert"
                 if not dry_run and self.db.is_already_processed(
                     mode=mode,
                     original_id=item.get("id", "") if mode == "internal" else "",
@@ -291,6 +319,7 @@ class PipelineManager:
                         cfg.load_guard,
                         stop_event=self._stop_event,
                         on_state_change=_load_state_cb,
+                        immich_queue_fn=_immich_queue_count if cfg.load_guard.check_immich_jobs else None,
                     )
                     if self._stop_event.is_set():
                         return
@@ -362,6 +391,8 @@ class PipelineManager:
                         await self.log("info", f"Triggered Immich External Library scan for {ext_cfg.name}")
 
             final_status = "stopped" if self._stop_event.is_set() else "completed"
+            report = self.db.build_job_report(job_id)
+            self.state.report = report
             self.db.update_job(
                 job_id,
                 status=final_status,
@@ -371,6 +402,7 @@ class PipelineManager:
                 skipped_items=self.state.skipped,
                 failed_items=self.state.failed,
                 bytes_saved=self.state.bytes_saved,
+                report_json=json.dumps(report),
             )
             await self.log(
                 "info",
@@ -387,6 +419,7 @@ class PipelineManager:
             await self.log("error", f"Batch aborted with error: {exc}")
             await self._send_webhook(cfg, "failed", str(exc))
         finally:
+            self.power_guard.stop()
             self.state.running = False
             self.state.paused_by_load = False
             self.state.paused_by_user = False
@@ -411,8 +444,95 @@ class PipelineManager:
         filename = item["filename"]
         do_live_strip = item.get("eligible_live_strip") and (profile.live_photo.policy == "strip" or strip_live_only)
 
-        # Step A: Live Photo -> Still Photo (API-Safe)
+        # Step A: Live Photo -> Still Photo (iOS API-Safe or Android Motion Photo strip)
         if do_live_strip:
+            if item.get("is_android_motion_photo"):
+                worker.stage = "Encode / Strip Live MOV"
+                await self.emit_state()
+                if dry_run:
+                    est_mp = int(item.get("live_photo_video_size") or int(item.get("size_bytes", 0) * 0.45))
+                    self.state.processed += 1
+                    self.state.succeeded += 1
+                    self.state.bytes_saved += est_mp
+                    self.db.record_asset(
+                        {
+                            "job_id": job_id,
+                            "mode": "internal",
+                            "action_type": "android_motion_strip",
+                            "user_or_share": user.name,
+                            "profile_id": profile.id,
+                            "original_id": asset_id,
+                            "original_path": filename,
+                            "new_path": filename,
+                            "original_size": item.get("size_bytes", 0),
+                            "new_size": max(0, item.get("size_bytes", 0) - est_mp),
+                            "bytes_saved": est_mp,
+                            "status": "success",
+                            "dry_run": True,
+                        }
+                    )
+                    await self.log("info", f"[DRY-RUN] Would strip Android Motion Photo MP4 from {filename}")
+                    return
+
+                loop = asyncio.get_running_loop()
+                with self.temp_mgr.asset_scope(f"int_mp_{asset_id}_{uuid.uuid4().hex[:6]}") as work_dir:
+                    src_local = work_dir / filename
+                    dst_local = work_dir / f"stripped_{filename}"
+                    orig_size = await client.download_original(asset_id, src_local)
+                    mp_info = await loop.run_in_executor(None, detect_android_motion_photo, src_local)
+                    if mp_info:
+                        await loop.run_in_executor(None, strip_android_motion_photo, src_local, dst_local)
+                        ver = await loop.run_in_executor(None, verify_converted_media, src_local, dst_local, "photo")
+                        if not ver.ok:
+                            raise RuntimeError(f"Motion Photo verification failed: {ver.reason}")
+                        new_size = dst_local.stat().st_size
+                        bytes_saved = max(0, orig_size - new_size)
+                        albums = await client.get_asset_albums(asset_id)
+                        uploaded = await client.upload_asset(
+                            dst_local,
+                            file_created_at=item.get("file_created_at") or datetime.now(timezone.utc).isoformat(),
+                            file_modified_at=item.get("file_modified_at") or datetime.now(timezone.utc).isoformat(),
+                            is_favorite=bool(item.get("is_favorite")),
+                        )
+                        new_id = uploaded.get("id", "")
+                        for alb in albums:
+                            if alb.get("id") and new_id:
+                                await client.add_asset_to_album(alb["id"], new_id)
+                        if new_id:
+                            upd: dict[str, Any] = {}
+                            if item.get("description"):
+                                upd["description"] = item["description"]
+                            if item.get("is_archived"):
+                                upd["visibility"] = "archive"
+                            if item.get("rating") is not None:
+                                upd["rating"] = item["rating"]
+                            if upd:
+                                await client.update_asset(new_id, upd)
+                        await client.trash_assets([asset_id])
+                        self.state.processed += 1
+                        self.state.succeeded += 1
+                        self.state.bytes_saved += bytes_saved
+                        self.db.record_asset(
+                            {
+                                "job_id": job_id,
+                                "mode": "internal",
+                                "action_type": "android_motion_strip",
+                                "user_or_share": user.name,
+                                "profile_id": profile.id,
+                                "original_id": asset_id,
+                                "original_path": filename,
+                                "new_id": new_id,
+                                "new_path": filename,
+                                "original_size": orig_size,
+                                "new_size": new_size,
+                                "bytes_saved": bytes_saved,
+                                "status": "success",
+                                "dry_run": False,
+                            }
+                        )
+                        await self.log("info", f"Stripped Android Motion Photo MP4 from {filename} (saved {bytes_saved} B)")
+                        return
+
             worker.stage = "Encode / Strip Live MOV"
             await self.emit_state()
             mov_id = item.get("live_photo_video_id", "")
@@ -492,6 +612,28 @@ class PipelineManager:
             worker.stage = "Probe"
             await self.emit_state()
             orig_probe = await loop.run_in_executor(None, probe_media, src_local)
+            if media_type == "video":
+                smart_skip = should_skip_video_smart(orig_probe, profile.video)
+                if smart_skip:
+                    self.state.processed += 1
+                    self.state.skipped += 1
+                    self.db.record_asset(
+                        {
+                            "job_id": job_id,
+                            "mode": "internal",
+                            "action_type": "video_convert",
+                            "user_or_share": user.name,
+                            "profile_id": profile.id,
+                            "original_id": asset_id,
+                            "original_path": filename,
+                            "original_size": orig_size,
+                            "status": "skipped",
+                            "dry_run": False,
+                            "error_log": smart_skip,
+                        }
+                    )
+                    await self.log("info", f"{smart_skip}: {filename}")
+                    return
             orig_meta_raw = await loop.run_in_executor(None, get_exiftool().read_metadata, src_local)
             orig_meta_summary = summarize_metadata(orig_meta_raw, orig_probe)
 
@@ -576,8 +718,18 @@ class PipelineManager:
                 update_payload["description"] = item["description"]
             if item.get("is_archived"):
                 update_payload["visibility"] = "archive"
+            if item.get("rating") is not None:
+                update_payload["rating"] = item["rating"]
             if update_payload and new_id:
                 await client.update_asset(new_id, update_payload)
+
+            if item.get("stack_id") and new_id:
+                try:
+                    stack_data = await client.get_stack(item["stack_id"])
+                    stack_assets = [a["id"] for a in stack_data.get("assets", []) if a.get("id") and a.get("id") != asset_id]
+                    await client.create_stack([new_id, *stack_assets])
+                except Exception:
+                    pass
 
             worker.stage = "Safe Trash"
             await self.emit_state()
@@ -632,6 +784,70 @@ class PipelineManager:
         do_live_strip = item.get("eligible_live_strip") and (profile.live_photo.policy == "strip" or strip_live_only)
 
         if do_live_strip:
+            if item.get("is_android_motion_photo"):
+                worker.stage = "Encode / Strip Live MOV"
+                await self.emit_state()
+                if dry_run:
+                    est_mp = int(item.get("live_photo_video_size") or int(item.get("size_bytes", 0) * 0.45))
+                    self.state.processed += 1
+                    self.state.succeeded += 1
+                    self.state.bytes_saved += est_mp
+                    self.db.record_asset(
+                        {
+                            "job_id": job_id,
+                            "mode": "external",
+                            "action_type": "android_motion_strip",
+                            "user_or_share": ext_cfg.name,
+                            "profile_id": profile.id,
+                            "original_path": rel_path,
+                            "new_path": rel_path,
+                            "original_size": item.get("size_bytes", 0),
+                            "new_size": max(0, item.get("size_bytes", 0) - est_mp),
+                            "bytes_saved": est_mp,
+                            "status": "success",
+                            "dry_run": True,
+                        }
+                    )
+                    await self.log("info", f"[DRY-RUN] Would strip Android Motion Photo MP4 from {rel_path}")
+                    return
+
+                loop = asyncio.get_running_loop()
+                with self.temp_mgr.asset_scope(f"ext_mp_{uuid.uuid4().hex[:8]}") as work_dir:
+                    src_local = work_dir / filename
+                    dst_local = work_dir / f"stripped_{filename}"
+                    await loop.run_in_executor(None, backend.copy_to_temp, rel_path, src_local)
+                    orig_size = src_local.stat().st_size
+                    await loop.run_in_executor(None, strip_android_motion_photo, src_local, dst_local)
+                    ver = await loop.run_in_executor(None, verify_converted_media, src_local, dst_local, "photo")
+                    if not ver.ok:
+                        raise RuntimeError(f"Motion Photo verification failed: {ver.reason}")
+                    new_size = dst_local.stat().st_size
+                    bytes_saved = max(0, orig_size - new_size)
+                    if ext_cfg.trash_mode != "direct_delete":
+                        await loop.run_in_executor(None, backend.move_to_mirror_trash, rel_path)
+                    await loop.run_in_executor(None, backend.write_from_temp, dst_local, rel_path)
+                    self.state.processed += 1
+                    self.state.succeeded += 1
+                    self.state.bytes_saved += bytes_saved
+                    self.db.record_asset(
+                        {
+                            "job_id": job_id,
+                            "mode": "external",
+                            "action_type": "android_motion_strip",
+                            "user_or_share": ext_cfg.name,
+                            "profile_id": profile.id,
+                            "original_path": rel_path,
+                            "new_path": rel_path,
+                            "original_size": orig_size,
+                            "new_size": new_size,
+                            "bytes_saved": bytes_saved,
+                            "status": "success",
+                            "dry_run": False,
+                        }
+                    )
+                    await self.log("info", f"Stripped Android Motion Photo MP4 from {rel_path} (saved {bytes_saved} B)")
+                    return
+
             worker.stage = "Safe Trash"
             await self.emit_state()
             trash_rel = ""
@@ -716,6 +932,27 @@ class PipelineManager:
             worker.stage = "Probe"
             await self.emit_state()
             orig_probe = await loop.run_in_executor(None, probe_media, src_local)
+            if media_type == "video":
+                smart_skip = should_skip_video_smart(orig_probe, profile.video)
+                if smart_skip:
+                    self.state.processed += 1
+                    self.state.skipped += 1
+                    self.db.record_asset(
+                        {
+                            "job_id": job_id,
+                            "mode": "external",
+                            "action_type": "video_convert",
+                            "user_or_share": ext_cfg.name,
+                            "profile_id": profile.id,
+                            "original_path": rel_path,
+                            "original_size": orig_size,
+                            "status": "skipped",
+                            "dry_run": False,
+                            "error_log": smart_skip,
+                        }
+                    )
+                    await self.log("info", f"{smart_skip}: {rel_path}")
+                    return
             orig_meta_raw = await loop.run_in_executor(None, get_exiftool().read_metadata, src_local)
             orig_meta_summary = summarize_metadata(orig_meta_raw, orig_probe)
 
@@ -843,3 +1080,58 @@ class PipelineManager:
                 await client.post(notif.webhook_url, json=payload)
         except Exception:
             pass
+
+    async def undo_job(self, cfg: RootConfig, job_id: str) -> dict[str, Any]:
+        """One-click Job-Level Rollback: restore originals and trash/remove converted replacements."""
+        job = self.db.get_job(job_id)
+        if not job:
+            raise ValueError(f"Job {job_id} not found")
+        if job.get("undone"):
+            raise ValueError(f"Job {job_id} has already been undone")
+        if job.get("dry_run"):
+            raise ValueError("Dry-Run jobs make no modifications and cannot be undone")
+
+        records = self.db.get_job_assets(job_id, only_succeeded=True)
+        restored_count = 0
+        errors: list[str] = []
+
+        if job["mode"] == "internal":
+            users_by_name = {u.name: u for u in cfg.immich_users}
+            for rec in records:
+                user = users_by_name.get(rec.get("user_or_share", ""))
+                if not user:
+                    errors.append(f"User {rec.get('user_or_share')} missing in config")
+                    continue
+                client = ImmichClient(user.server_url, user.api_key)
+                try:
+                    if rec.get("original_id"):
+                        await client.restore_from_trash([rec["original_id"]])
+                    if rec["action_type"] == "live_photo_strip" and rec.get("new_id") and rec.get("original_id"):
+                        await client.update_asset(rec["new_id"], {"livePhotoVideoId": rec["original_id"]})
+                    elif rec.get("new_id") and rec["new_id"] != rec.get("original_id"):
+                        await client.trash_assets([rec["new_id"]])
+                    restored_count += 1
+                except Exception as exc:
+                    errors.append(f"{rec.get('original_path')}: {exc}")
+        else:
+            ext_by_name = {e.name: e for e in cfg.external_sources}
+            for rec in records:
+                ext_cfg = ext_by_name.get(rec.get("user_or_share", ""))
+                if not ext_cfg:
+                    errors.append(f"External source {rec.get('user_or_share')} missing in config")
+                    continue
+                backend = get_storage_backend(ext_cfg)
+                try:
+                    orig_rel = rec.get("original_path", "")
+                    new_rel = rec.get("new_path", "")
+                    if new_rel and new_rel not in ("(deleted)", orig_rel) and not new_rel.startswith("_ImmichSlim_Trash"):
+                        backend.move_to_mirror_trash(new_rel, trash_folder="_ImmichSlim_Trash/_Undo_Converted")
+                    if orig_rel:
+                        backend.restore_from_mirror_trash(orig_rel)
+                    restored_count += 1
+                except Exception as exc:
+                    errors.append(f"{rec.get('original_path')}: {exc}")
+
+        self.db.mark_job_undone(job_id)
+        await self.log("info", f"Undid job {job_id}: restored {restored_count} items")
+        return {"ok": True, "job_id": job_id, "restored_count": restored_count, "errors": errors}

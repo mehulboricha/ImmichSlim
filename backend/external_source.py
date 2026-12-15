@@ -42,6 +42,9 @@ class StorageBackend(Protocol):
     def copy_to_temp(self, rel_path: str, local_dst: Path) -> None: ...
     def write_from_temp(self, local_src: Path, rel_path: str) -> None: ...
     def move_to_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str: ...
+    def restore_from_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str: ...
+    def list_mirror_trash(self, trash_folder: str = "_ImmichSlim_Trash") -> list[dict[str, Any]]: ...
+    def purge_mirror_trash(self, older_than_days: int | None = None, trash_folder: str = "_ImmichSlim_Trash") -> dict[str, Any]: ...
     def delete_file(self, rel_path: str) -> None: ...
 
 
@@ -139,6 +142,56 @@ class VolumeBackend:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dst))
         return trash_rel
+
+    def restore_from_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str:
+        clean_rel = rel_path[len(trash_folder) + 1 :] if rel_path.startswith(f"{trash_folder}/") else rel_path
+        src = self._resolve_rel(str(Path(trash_folder) / clean_rel))
+        dst = self._resolve_rel(clean_rel)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        return clean_rel
+
+    def list_mirror_trash(self, trash_folder: str = "_ImmichSlim_Trash") -> list[dict[str, Any]]:
+        trash_root = self._resolve_rel(trash_folder)
+        if not trash_root.exists():
+            return []
+        now_ts = datetime.now(timezone.utc).timestamp()
+        items: list[dict[str, Any]] = []
+        for fp in sorted(trash_root.rglob("*")):
+            if fp.is_file() and not fp.name.startswith("._"):
+                st = fp.stat()
+                rel_inside = str(fp.relative_to(trash_root))
+                items.append(
+                    {
+                        "rel_path": rel_inside,
+                        "name": fp.name,
+                        "size_bytes": st.st_size,
+                        "age_days": round(max(0.0, (now_ts - st.st_mtime) / 86400.0), 1),
+                        "mtime": st.st_mtime,
+                    }
+                )
+        return items
+
+    def purge_mirror_trash(
+        self,
+        older_than_days: int | None = None,
+        trash_folder: str = "_ImmichSlim_Trash",
+    ) -> dict[str, Any]:
+        trash_root = self._resolve_rel(trash_folder)
+        if not trash_root.exists():
+            return {"deleted_files": 0, "freed_bytes": 0}
+        now_ts = datetime.now(timezone.utc).timestamp()
+        deleted = 0
+        freed = 0
+        for fp in list(trash_root.rglob("*")):
+            if fp.is_file():
+                st = fp.stat()
+                age_d = max(0.0, (now_ts - st.st_mtime) / 86400.0)
+                if older_than_days is None or age_d >= older_than_days:
+                    freed += st.st_size
+                    fp.unlink(missing_ok=True)
+                    deleted += 1
+        return {"deleted_files": deleted, "freed_bytes": freed}
 
     def delete_file(self, rel_path: str) -> None:
         self._resolve_rel(rel_path).unlink(missing_ok=True)
@@ -240,6 +293,63 @@ class SmbBackend:
             smbclient.makedirs(self._unc(parent), exist_ok=True)
         smbclient.rename(self._unc(rel_path), self._unc(trash_rel))
         return trash_rel
+
+    def restore_from_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str:
+        smbclient = self._register()
+        clean_rel = rel_path[len(trash_folder) + 1 :] if rel_path.startswith(f"{trash_folder}/") else rel_path
+        trash_rel = posixpath.join(trash_folder, clean_rel)
+        parent = posixpath.dirname(clean_rel)
+        if parent:
+            smbclient.makedirs(self._unc(parent), exist_ok=True)
+        smbclient.rename(self._unc(trash_rel), self._unc(clean_rel))
+        return clean_rel
+
+    def list_mirror_trash(self, trash_folder: str = "_ImmichSlim_Trash") -> list[dict[str, Any]]:
+        smbclient = self._register()
+        now_ts = datetime.now(timezone.utc).timestamp()
+        items: list[dict[str, Any]] = []
+        try:
+            smbclient.stat(self._unc(trash_folder))
+        except Exception:
+            return []
+
+        def _walk_trash(rel_dir: str) -> None:
+            full_rel = posixpath.join(trash_folder, rel_dir) if rel_dir else trash_folder
+            for entry in sorted(smbclient.scandir(self._unc(full_rel)), key=lambda e: e.name.lower()):
+                if entry.name.startswith("._"):
+                    continue
+                child_rel = posixpath.join(rel_dir, entry.name) if rel_dir else entry.name
+                if entry.is_dir():
+                    _walk_trash(child_rel)
+                else:
+                    st = entry.stat()
+                    items.append(
+                        {
+                            "rel_path": child_rel,
+                            "name": entry.name,
+                            "size_bytes": st.st_size,
+                            "age_days": round(max(0.0, (now_ts - st.st_mtime) / 86400.0), 1),
+                            "mtime": st.st_mtime,
+                        }
+                    )
+
+        _walk_trash("")
+        return items
+
+    def purge_mirror_trash(
+        self,
+        older_than_days: int | None = None,
+        trash_folder: str = "_ImmichSlim_Trash",
+    ) -> dict[str, Any]:
+        smbclient = self._register()
+        deleted = 0
+        freed = 0
+        for item in self.list_mirror_trash(trash_folder):
+            if older_than_days is None or item["age_days"] >= older_than_days:
+                smbclient.remove(self._unc(posixpath.join(trash_folder, item["rel_path"])))
+                deleted += 1
+                freed += int(item["size_bytes"])
+        return {"deleted_files": deleted, "freed_bytes": freed}
 
     def delete_file(self, rel_path: str) -> None:
         smbclient = self._register()
@@ -401,11 +511,64 @@ def scan_external_candidates(
             except Exception as exc:
                 live_info["safety_warning"] = f"ffprobe failed on paired .mov: {exc}"
 
+        is_android_motion = False
+        motion_embedded_bytes = 0
+        if (
+            is_photo
+            and profile.live_photo.include_android_motion_photos
+            and ext in (".jpg", ".jpeg")
+            and (entry.name.lower().endswith(".mp.jpg") or entry.name.lower().startswith("mvimg"))
+        ):
+            if isinstance(backend, VolumeBackend):
+                try:
+                    from backend.motion_photo import detect_android_motion_photo
+
+                    mp = detect_android_motion_photo(backend._resolve_rel(entry.rel_path))
+                    if mp:
+                        is_android_motion = True
+                        motion_embedded_bytes = int(mp["embedded_video_bytes"])
+                except Exception:
+                    pass
+            else:
+                is_android_motion = True
+
         if media_filter == "photos" and media_kind != "photo":
             continue
         if media_filter == "videos" and media_kind != "video":
             continue
-        if media_filter == "live" and not (live_info["is_verified_live_photo"] or live_info["safety_warning"]):
+        if media_filter == "live" and not (
+            live_info["is_verified_live_photo"] or live_info["safety_warning"] or is_android_motion
+        ):
+            continue
+
+        if is_android_motion:
+            eligible_live_strip = age_days >= live_age_threshold
+            skip_reason = evaluate_profile_skip_reason(entry.name, media_kind, profile)
+            eligible_convert = (age_days >= global_age_days) and (skip_reason is None)
+            if not eligible_live_strip and not eligible_convert:
+                continue
+            candidates.append(
+                {
+                    "id": entry.rel_path,
+                    "mode": "external",
+                    "source_id": source_cfg.id,
+                    "source_name": source_cfg.name,
+                    "filename": entry.name,
+                    "original_path": entry.rel_path,
+                    "media_type": "photo",
+                    "age_days": round(age_days, 1),
+                    "size_bytes": entry.size_bytes,
+                    "is_live_photo": False,
+                    "is_android_motion_photo": True,
+                    "live_photo_video_size": motion_embedded_bytes,
+                    "live_verified": True,
+                    "live_photo_paired_still": entry.name,
+                    "safety_badge": f"Android Motion Photo (~{round(motion_embedded_bytes / 1024 / 1024, 2)} MB MP4)",
+                    "safety_warning": "",
+                    "eligible_live_strip": eligible_live_strip,
+                    "eligible_convert": eligible_convert,
+                }
+            )
             continue
 
         if live_info["is_verified_live_photo"]:

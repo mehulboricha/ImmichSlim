@@ -84,6 +84,8 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
               className={`px-2.5 py-1 rounded-full font-semibold ${
                 pipeline.paused_by_load
                   ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40 animate-pulse'
+                  : pipeline.paused_by_user
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                   : pipeline.running
                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                   : 'bg-slate-800 text-slate-400'
@@ -118,6 +120,49 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
           />
         </div>
       </div>
+
+      {/* Rich Dry-Run / Post-Batch Impact Report Card */}
+      {!pipeline.running && pipeline.report && pipeline.report.job_id && (
+        <div className="glass-card p-5 border-indigo-500/30 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-white">
+              {pipeline.report.dry_run ? 'Pre-Flight Dry-Run Simulation Report' : 'Batch Execution Report'}
+            </h3>
+            <span className="text-xs text-emerald-300 font-semibold">
+              Est. Reclaim: {formatBytes(pipeline.report.estimated_saved_bytes || 0)} · Est. Runtime: ~
+              {pipeline.report.estimated_runtime_minutes ?? 0} min (at {pipeline.report.historical_avg_fps ?? 60} fps)
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2 text-xs">
+            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+              <div className="text-slate-400">Photos</div>
+              <strong className="text-base text-white">{pipeline.report.photos ?? 0}</strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+              <div className="text-slate-400">SDR Videos</div>
+              <strong className="text-base text-white">{pipeline.report.sdr_videos ?? 0}</strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+              <div className="text-slate-400">10-bit HDR Videos</div>
+              <strong className="text-base text-cyan-300">{pipeline.report.hdr_videos ?? 0}</strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+              <div className="text-slate-400">iOS Live Strips</div>
+              <strong className="text-base text-amber-300">{pipeline.report.ios_live_photos ?? 0}</strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+              <div className="text-slate-400">Android Motion</div>
+              <strong className="text-base text-emerald-300">{pipeline.report.android_motion_photos ?? 0}</strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+              <div className="text-slate-400">Skipped / Failed</div>
+              <strong className="text-base text-slate-200">
+                {pipeline.report.skipped ?? 0} / {pipeline.report.failed ?? 0}
+              </strong>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Parallel Worker Cards + Live Server Load Sparkline */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

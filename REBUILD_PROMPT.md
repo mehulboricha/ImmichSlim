@@ -2,7 +2,7 @@
 
 > **Purpose:** This document is a complete, self-contained engineering specification and rebuild prompt for **ImmichSlim**. If the repository is ever lost, feed this prompt to an AI coding agent to regenerate the entire project, architecture, UI/UX, safety guardrails, scripts, documentation, and test suite from scratch.
 >
-> *Maintained automatically as the project evolves. Current version: `1.0.0` (2026-12-16).*
+> *Maintained automatically as the project evolves. Current version: `1.1.0` (2026-12-16).*
 
 ---
 
@@ -34,8 +34,10 @@ ImmichSlim/
 │   ├── external_source.py            # Mode 2: VolumeBackend + SmbBackend (smbprotocol), exclusions, double-verified Live Photo check, _ImmichSlim_Trash
 │   ├── immich_client.py              # Mode 1: Async httpx Immich REST client, strict isExternal=false filter, API-safe Live Photo unlink+trash, album/metadata transfer, restore trash, library scan
 │   ├── load_guard.py                 # HTTP (/load) & SSH (/proc/loadavg) Server Load Guard, threshold 8.00, poll interval 10s, pause/resume wait loop
-│   ├── media_engine.py               # ffprobe HDR/DV inspection, ExifTool -stay_open runner, macOS sips + pillow-heif/Pillow/avifenc photo engine, VideoToolbox + libx265/libsvtav1/libx264 video engine, post-conversion verification
-│   ├── pipeline.py                   # Multi-worker asyncio/ThreadPool orchestrator, 9-stage stepper, WebSocket event broadcast, Dry-Run, pause/resume/stop, webhook notifications
+│   ├── media_engine.py               # ffprobe HDR/DV inspection, ExifTool -stay_open runner, macOS sips + pillow-heif/Pillow/avifenc photo engine, VideoToolbox + libx265/libsvtav1/libx264 video engine, Smart Pre-Skip, Visual SSIM/PSNR preview, post-conversion verification
+│   ├── motion_photo.py               # Android Motion Photo (.MP.jpg / embedded MP4) detection and safe stripping
+│   ├── pipeline.py                   # Multi-worker asyncio/ThreadPool orchestrator, 9-stage stepper, Undo Job rollback, WebSocket event broadcast, Dry-Run report, pause/resume/stop, webhook notifications
+│   ├── power_guard.py                # macOS caffeinate sleep prevention and pmset low-battery pause guard
 │   ├── preflight.py                  # System health & dependency pre-flight checker
 │   ├── scheduler.py                  # macOS launchd .plist & cron schedule generator
 │   └── main.py                       # FastAPI + Uvicorn app, lifespan .temp sweep/wipe, REST API, WS /ws/events, SPA serving
@@ -72,6 +74,7 @@ ImmichSlim/
 │   ├── test_metadata_and_verification.py
 │   ├── test_load_guard.py
 │   └── test_api_and_config.py
+│   └── test_v110_features.py
 ├── .gitignore, LICENSE (MIT), README.md, CONTRIBUTING.md, CHANGELOG.md, config.example.yaml, pyproject.toml, requirements.txt
 └── REBUILD_PROMPT.md
 ```
@@ -103,7 +106,10 @@ ImmichSlim/
 - For `tonemap_sdr`: dynamically select `zscale`+`tonemap=hable` if compiled in, else `colorspace=all=bt709:iall=bt2020:fast=1,format=yuv420p`.
 - Scale based on short edge (`min(width, height) > max_h`) with even `-2` dimensions so portrait iPhone 4K videos (`2160x3840`) scale cleanly to `1080x1920` without ever upscaling.
 - Audio: `-c:a copy` by default with automatic retry fallback to `aac 192k` if stream copy is incompatible with container.
-- Auto-skip videos whose filename stem already ends with target suffix (`_h265`, `_av1`, `_h264`, or custom suffix).
+- Auto-skip videos whose filename stem ends with the target suffix OR any suffix in `skip_optimized_suffixes` (default: `["_h265", "_av1", "_h264", "_hevc"]` — ensuring `_h265` videos are always skipped across all profiles).
+- Optional Smart Pre-Skip (`skip_if_already_target_codec`, `skip_if_max_bitrate_mbps`) skips videos already encoded in target codec within resolution/bitrate limits.
+- Visual Quality Inspector (`generate_visual_comparison` + `POST /api/inspector/visual-preview`) computes SSIM & PSNR via `ffmpeg` and returns matched before/after preview PNGs for the interactive split-slider.
+- macOS `PowerGuard` (`backend/power_guard.py`) spawns `caffeinate -dimsu` during active batches and supports optional battery-level pausing.
 
 ### ExifTool `-stay_open` & Verification
 - Persistent `ExifToolRunner` (`exiftool -stay_open True -@ -`) copies tags using:
@@ -122,7 +128,11 @@ ImmichSlim/
 - Independent Live Photo age evaluation via `resolve_live_photo_age_days(global_age_days, live_opts)` supporting `same_as_global`, `immediate` (0 days), and `custom_days`.
 - API-Safe Live Photo Strip: `PUT /api/assets/{still_id}` with `{"livePhotoVideoId": null}`, followed by `DELETE /api/assets` with `{"ids": [live_video_id], "force": false}`.
 - Standard asset replacement: downloads original to `./.temp`, converts, verifies, checks Server Load Guard, uploads via `POST /api/assets`, copies Albums (`GET /api/albums?assetId=...` -> `PUT /api/albums/{id}/assets`), Favorites, Archive (`visibility: "archive"`), Description, moves original to Immich Trash (`force: false`), and cleans `./.temp`.
-- Includes `POST /api/trash/restore/assets` helper exposed in History tab.
+- Skip assets with `deviceId == "ImmichSlim"` automatically. Preserve `rating` (`PUT /api/assets/{id}`), re-link `stack` groups (`GET /api/stacks/{id}` + `POST /api/stacks`), and support `sidecarData` on upload.
+- Android Motion Photo stripping (`backend/motion_photo.py`): detects trailing MP4 boxes inside `.MP.jpg` / `MVIMG*.jpg` and strips cleanly while clearing `GCamera` XMP tags.
+- One-Click Batch Rollback (`POST /api/jobs/{job_id}/undo`) and External `_ImmichSlim_Trash` Review/Restore/Purge Manager (`/api/external/trash*`).
+- Rich Dry-Run Pre-Flight Impact Report (`GET /api/jobs/{job_id}/report`) with category breakdown and historical FPS runtime estimate.
+- Optional Immich Server Job-Queue Guard (`check_immich_jobs` polling `GET /api/jobs`) integrated into `LoadGuard`.
 
 ### Mode 2: External Library (`backend/external_source.py`)
 - Supports both `SmbBackend` (`smbprotocol`) and `VolumeBackend` (`/Volumes/...`).

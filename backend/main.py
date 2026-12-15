@@ -29,8 +29,15 @@ from backend.database import Database
 from backend.external_source import get_storage_backend, scan_external_candidates
 from backend.immich_client import ImmichClient, classify_internal_candidates
 from backend.load_guard import LoadGuard
-from backend.media_engine import get_exiftool
+from backend.media_engine import (
+    convert_photo,
+    convert_video,
+    generate_visual_comparison,
+    get_exiftool,
+    probe_media,
+)
 from backend.pipeline import PipelineManager
+from backend.power_guard import get_battery_status
 from backend.preflight import check_preflight
 from backend.scheduler import generate_schedule_snippets
 from backend.temp_manager import TempManager
@@ -128,6 +135,26 @@ class RestoreTrashRequest(BaseModel):
 class RetryFailedRequest(BaseModel):
     history_ids: list[int] | None = None
     dry_run: bool = False
+
+
+class ExternalTrashRestoreRequest(BaseModel):
+    source_id: str
+    rel_paths: list[str]
+
+
+class ExternalTrashPurgeRequest(BaseModel):
+    source_id: str
+    older_than_days: int | None = None
+
+
+class VisualPreviewRequest(BaseModel):
+    mode: str  # "internal" | "external"
+    item_id: str
+    media_type: str = "photo"
+    user_id: str = ""
+    source_id: str = ""
+    filename: str = "sample.jpg"
+    profile_id: str | None = None
 
 
 @app.get("/api/health")
@@ -467,6 +494,117 @@ def resume_job() -> dict[str, Any]:
 def stop_job() -> dict[str, Any]:
     get_runtime().pipeline.stop()
     return {"ok": True}
+
+
+@app.get("/api/power/status")
+def power_status() -> dict[str, Any]:
+    return get_battery_status()
+
+
+@app.get("/api/external/trash")
+def list_external_trash(source_id: str) -> dict[str, Any]:
+    rt = get_runtime()
+    src = next((s for s in rt.cfg_mgr.get().external_sources if s.id == source_id), None)
+    if not src:
+        raise HTTPException(status_code=404, detail="External source not found")
+    try:
+        items = get_storage_backend(src).list_mirror_trash()
+        total_bytes = sum(int(i.get("size_bytes", 0)) for i in items)
+        return {"source_id": source_id, "items": items, "count": len(items), "total_bytes": total_bytes}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/external/trash/restore")
+def restore_external_trash(req: ExternalTrashRestoreRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    src = next((s for s in rt.cfg_mgr.get().external_sources if s.id == req.source_id), None)
+    if not src:
+        raise HTTPException(status_code=404, detail="External source not found")
+    backend = get_storage_backend(src)
+    restored = [backend.restore_from_mirror_trash(p) for p in req.rel_paths]
+    return {"ok": True, "restored": restored}
+
+
+@app.post("/api/external/trash/purge")
+def purge_external_trash(req: ExternalTrashPurgeRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    src = next((s for s in rt.cfg_mgr.get().external_sources if s.id == req.source_id), None)
+    if not src:
+        raise HTTPException(status_code=404, detail="External source not found")
+    res = get_storage_backend(src).purge_mirror_trash(older_than_days=req.older_than_days)
+    return {"ok": True, **res}
+
+
+@app.get("/api/jobs")
+def list_jobs(limit: int = 30) -> list[dict[str, Any]]:
+    jobs = get_runtime().db.list_jobs(limit)
+    for j in jobs:
+        try:
+            j["report"] = json.loads(j.get("report_json") or "{}")
+        except Exception:
+            j["report"] = {}
+    return jobs
+
+
+@app.get("/api/jobs/{job_id}/report")
+def get_job_report(job_id: str) -> dict[str, Any]:
+    report = get_runtime().db.build_job_report(job_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return report
+
+
+@app.post("/api/jobs/{job_id}/undo")
+async def undo_job(job_id: str) -> dict[str, Any]:
+    rt = get_runtime()
+    try:
+        return await rt.pipeline.undo_job(rt.cfg_mgr.get(), job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/inspector/visual-preview")
+async def visual_preview(req: VisualPreviewRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    cfg = rt.cfg_mgr.get()
+    prof = cfg.get_profile(req.profile_id)
+    media_type = "video" if req.media_type == "video" else "photo"
+    out_name = build_output_filename(req.filename, media_type, prof)
+
+    loop = asyncio.get_running_loop()
+    with rt.temp_mgr.asset_scope(f"vis_{req.item_id[:24]}") as work_dir:
+        src_local = work_dir / req.filename
+        dst_local = work_dir / out_name
+
+        if req.mode == "internal":
+            user = next((u for u in cfg.immich_users if u.id == req.user_id), None)
+            if not user:
+                raise HTTPException(status_code=404, detail="User not found")
+            client = ImmichClient(user.server_url, user.api_key)
+            await client.download_original(req.item_id, src_local)
+        else:
+            src_cfg = next((s for s in cfg.external_sources if s.id == req.source_id), None)
+            if not src_cfg:
+                raise HTTPException(status_code=404, detail="External source not found")
+            await loop.run_in_executor(None, get_storage_backend(src_cfg).copy_to_temp, req.item_id, src_local)
+
+        orig_probe = await loop.run_in_executor(None, probe_media, src_local)
+        if media_type == "photo":
+            await loop.run_in_executor(None, convert_photo, src_local, dst_local, prof.photo)
+        else:
+            await loop.run_in_executor(None, convert_video, src_local, dst_local, prof.video, orig_probe)
+
+        result = await loop.run_in_executor(
+            None, generate_visual_comparison, src_local, dst_local, media_type, work_dir, orig_probe
+        )
+        return {
+            **result,
+            "original_filename": req.filename,
+            "converted_filename": out_name,
+            "profile_name": prof.name,
+            "hdr_format": orig_probe.hdr_format,
+        }
 
 
 @app.get("/api/jobs/logs")

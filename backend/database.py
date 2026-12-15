@@ -55,7 +55,9 @@ class Database:
                     bytes_saved INTEGER NOT NULL DEFAULT 0,
                     started_at TEXT NOT NULL,
                     finished_at TEXT,
-                    error_message TEXT DEFAULT ''
+                    error_message TEXT DEFAULT '',
+                    undone INTEGER NOT NULL DEFAULT 0,
+                    report_json TEXT DEFAULT '{}'
                 );
                 """
             )
@@ -87,7 +89,8 @@ class Database:
                     status TEXT NOT NULL,
                     dry_run INTEGER NOT NULL DEFAULT 0,
                     error_log TEXT DEFAULT '',
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    undone INTEGER NOT NULL DEFAULT 0
                 );
                 """
             )
@@ -109,6 +112,16 @@ class Database:
                 );
                 """
             )
+            # Safe forward migrations for existing DBs
+            for stmt in (
+                "ALTER TABLE jobs ADD COLUMN undone INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE jobs ADD COLUMN report_json TEXT DEFAULT '{}'",
+                "ALTER TABLE asset_history ADD COLUMN undone INTEGER NOT NULL DEFAULT 0",
+            ):
+                try:
+                    cur.execute(stmt)
+                except sqlite3.OperationalError:
+                    pass
             self._conn.commit()
 
     def close(self) -> None:
@@ -149,6 +162,8 @@ class Database:
             "bytes_saved",
             "finished_at",
             "error_message",
+            "undone",
+            "report_json",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
@@ -230,7 +245,7 @@ class Database:
                     """
                     SELECT 1 FROM asset_history
                     WHERE mode = ? AND original_id = ? AND action_type = ?
-                      AND status = 'success' AND dry_run = 0
+                      AND status = 'success' AND dry_run = 0 AND undone = 0
                     LIMIT 1
                     """,
                     (mode, original_id, action_type),
@@ -242,7 +257,7 @@ class Database:
                     """
                     SELECT 1 FROM asset_history
                     WHERE mode = ? AND original_path = ? AND action_type = ?
-                      AND status = 'success' AND dry_run = 0
+                      AND status = 'success' AND dry_run = 0 AND undone = 0
                     LIMIT 1
                     """,
                     (mode, original_path, action_type),
@@ -431,3 +446,96 @@ class Database:
         for r in rows:
             writer.writerow({k: r.get(k, "") for k in fieldnames})
         return buf.getvalue()
+
+    def get_job_assets(self, job_id: str, only_succeeded: bool = True) -> list[dict[str, Any]]:
+        with self._lock:
+            sql = "SELECT * FROM asset_history WHERE job_id = ?"
+            if only_succeeded:
+                sql += " AND status = 'success' AND dry_run = 0 AND undone = 0"
+            sql += " ORDER BY id ASC"
+            rows = self._conn.execute(sql, (job_id,)).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["original_meta"] = json.loads(d.pop("original_meta_json", "{}") or "{}")
+                d["new_meta"] = json.loads(d.pop("new_meta_json", "{}") or "{}")
+                d["hdr_flag"] = bool(d["hdr_flag"])
+                d["dry_run"] = bool(d["dry_run"])
+                d["undone"] = bool(d.get("undone", 0))
+                out.append(d)
+            return out
+
+    def mark_job_undone(self, job_id: str) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE jobs SET undone = 1, status = 'undone' WHERE id = ?", (job_id,))
+            self._conn.execute("UPDATE asset_history SET undone = 1 WHERE job_id = ?", (job_id,))
+            self._conn.commit()
+
+    def build_job_report(self, job_id: str) -> dict[str, Any]:
+        """Build a detailed simulation/impact report with category breakdown and runtime estimate."""
+        job = self.get_job(job_id)
+        if not job:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM asset_history WHERE job_id = ?", (job_id,)
+            ).fetchall()
+            avg_fps_row = self._conn.execute(
+                "SELECT COALESCE(AVG(CASE WHEN encoding_fps > 0 THEN encoding_fps END), 60.0) AS fps FROM asset_history WHERE status = 'success'"
+            ).fetchone()
+            avg_fps = float(avg_fps_row["fps"]) if avg_fps_row and avg_fps_row["fps"] else 60.0
+
+        photos = 0
+        sdr_videos = 0
+        hdr_videos = 0
+        ios_live = 0
+        android_motion = 0
+        skipped = 0
+        failed = 0
+        est_orig_bytes = 0
+        est_saved_bytes = 0
+
+        for r in rows:
+            st = r["status"]
+            at = r["action_type"]
+            if st == "skipped":
+                skipped += 1
+                continue
+            if st == "failed":
+                failed += 1
+                continue
+            est_orig_bytes += int(r["original_size"] or 0)
+            est_saved_bytes += int(r["bytes_saved"] or 0)
+            if at == "photo_convert":
+                photos += 1
+            elif at == "video_convert":
+                if r["hdr_flag"]:
+                    hdr_videos += 1
+                else:
+                    sdr_videos += 1
+            elif at == "live_photo_strip":
+                ios_live += 1
+            elif at == "android_motion_strip":
+                android_motion += 1
+
+        # Heuristic runtime estimate: ~0.4s/photo, ~0.2s/live strip, videos based on avg_fps (assume ~45s avg clip at 30fps = 1350 frames)
+        est_seconds = photos * 0.4 + (ios_live + android_motion) * 0.2 + (sdr_videos + hdr_videos) * (1350.0 / max(10.0, avg_fps))
+        return {
+            "job_id": job_id,
+            "mode": job["mode"],
+            "profile_id": job["profile_id"],
+            "dry_run": bool(job["dry_run"]),
+            "total_items": job["total_items"],
+            "photos": photos,
+            "sdr_videos": sdr_videos,
+            "hdr_videos": hdr_videos,
+            "ios_live_photos": ios_live,
+            "android_motion_photos": android_motion,
+            "skipped": skipped,
+            "failed": failed,
+            "estimated_original_bytes": est_orig_bytes,
+            "estimated_saved_bytes": est_saved_bytes,
+            "estimated_saved_gb": round(est_saved_bytes / (1024**3), 2),
+            "historical_avg_fps": round(avg_fps, 1),
+            "estimated_runtime_minutes": round(est_seconds / 60.0, 1),
+        }

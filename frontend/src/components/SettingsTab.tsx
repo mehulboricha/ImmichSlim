@@ -318,6 +318,22 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   className="w-full accent-amber-500 mt-2"
                 />
                 <p className="text-[10px] text-slate-500">Double-safety ffprobe limit (2.0s – 15.0s, default 5.0s)</p>
+                <label className="flex items-center gap-2 text-xs text-slate-300 mt-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={profDraft.live_photo.include_android_motion_photos}
+                    onChange={(e) =>
+                      setProfDraft({
+                        ...profDraft,
+                        live_photo: {
+                          ...profDraft.live_photo,
+                          include_android_motion_photos: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                  Also strip Android Motion Photos (.MP.jpg)
+                </label>
               </div>
             </div>
 
@@ -617,6 +633,44 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                           <option value="mov">MOV (.mov)</option>
                         </select>
                       </div>
+                      <div className="col-span-2">
+                        <label className="text-slate-400 block mb-1">
+                          Always-Skip Video Suffixes (comma-separated, e.g. _h265)
+                        </label>
+                        <input
+                          type="text"
+                          value={(profDraft.video.skip_optimized_suffixes || []).join(', ')}
+                          onChange={(e) =>
+                            setProfDraft({
+                              ...profDraft,
+                              video: {
+                                ...profDraft.video,
+                                skip_optimized_suffixes: e.target.value
+                                  .split(',')
+                                  .map((x) => x.trim())
+                                  .filter(Boolean),
+                              },
+                            })
+                          }
+                          className="input-field text-xs"
+                        />
+                      </div>
+                      <label className="col-span-2 flex items-center gap-2 text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={profDraft.video.skip_if_already_target_codec}
+                          onChange={(e) =>
+                            setProfDraft({
+                              ...profDraft,
+                              video: {
+                                ...profDraft.video,
+                                skip_if_already_target_codec: e.target.checked,
+                              },
+                            })
+                          }
+                        />
+                        Smart Pre-Skip if already target codec &amp; &lt;= target resolution
+                      </label>
                     </div>
                   </div>
                 </div>
@@ -693,6 +747,49 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     })
                   }
                   className="input-field"
+                />
+              </div>
+            </div>
+            <div className="pt-3 border-t border-slate-800 space-y-2">
+              <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draft.performance.prevent_mac_sleep}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      performance: { ...draft.performance, prevent_mac_sleep: e.target.checked },
+                    })
+                  }
+                />
+                Prevent macOS Sleep during batches (<code>caffeinate</code>)
+              </label>
+              <div className="flex items-center gap-3">
+                <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draft.performance.pause_on_low_battery}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        performance: { ...draft.performance, pause_on_low_battery: e.target.checked },
+                      })
+                    }
+                  />
+                  Pause if on MacBook battery below (%)
+                </label>
+                <input
+                  type="number"
+                  min={5}
+                  max={95}
+                  value={draft.performance.min_battery_percent}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      performance: { ...draft.performance, min_battery_percent: Number(e.target.value) },
+                    })
+                  }
+                  className="input-field w-20"
                 />
               </div>
             </div>
@@ -791,6 +888,42 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 className="input-field"
               />
             </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 pt-2 border-t border-slate-800/80">
+            <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.load_guard.check_immich_jobs}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    load_guard: { ...draft.load_guard, check_immich_jobs: e.target.checked },
+                  })
+                }
+              />
+              Also monitor Immich Server Job Queue (<code>/api/jobs</code>)
+            </label>
+            {draft.load_guard.check_immich_jobs && (
+              <div className="flex items-center gap-2">
+                <span className="text-slate-400">Max queued jobs:</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={draft.load_guard.max_immich_queued_jobs}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      load_guard: {
+                        ...draft.load_guard,
+                        max_immich_queued_jobs: Number(e.target.value),
+                      },
+                    })
+                  }
+                  className="input-field w-24"
+                />
+              </div>
+            )}
           </div>
 
           {draft.load_guard.method === 'http' ? (

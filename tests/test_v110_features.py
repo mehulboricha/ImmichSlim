@@ -1,0 +1,224 @@
+"""Unit tests for ImmichSlim v1.1.0 features."""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from backend.config import (
+    ExternalSourceConfig,
+    LoadGuardConfig,
+    RootConfig,
+    VideoConversionOptions,
+    get_builtin_profiles,
+    video_already_has_target_suffix,
+)
+from backend.database import Database
+from backend.external_source import VolumeBackend
+from backend.load_guard import LoadGuard, LoadReading
+from backend.media_engine import (
+    MediaProbe,
+    evaluate_profile_skip_reason,
+    generate_visual_comparison,
+    should_skip_video_smart,
+)
+from backend.motion_photo import detect_android_motion_photo, strip_android_motion_photo
+from backend.pipeline import PipelineManager
+from backend.temp_manager import TempManager
+
+
+def test_h265_suffix_always_skipped_across_profiles() -> None:
+    profiles = {p.id: p for p in get_builtin_profiles()}
+    av1_prof = profiles["max_space_saver"]
+
+    # Even under AV1 profile, an existing _h265 video MUST be skipped
+    assert video_already_has_target_suffix("2022_trip_h265.mp4", av1_prof.video) is True
+    assert video_already_has_target_suffix("2022_trip_H265.MOV", av1_prof.video) is True
+    assert evaluate_profile_skip_reason("2022_trip_h265.mp4", "video", av1_prof) is not None
+    assert evaluate_profile_skip_reason("2022_trip.mov", "video", av1_prof) is None
+
+
+def test_smart_video_pre_skip() -> None:
+    opts = VideoConversionOptions(
+        target_codec="h265",
+        max_resolution="1080p",
+        skip_if_already_target_codec=True,
+        skip_if_max_bitrate_mbps=10.0,
+    )
+    compact_1080 = MediaProbe(
+        path=Path("a.mp4"),
+        size_bytes=5_000_000,
+        duration_sec=10.0,
+        width=1920,
+        height=1080,
+        codec_name="hevc",
+    )
+    assert should_skip_video_smart(compact_1080, opts) is not None
+
+    # 4K HEVC should NOT be skipped when target is 1080p
+    uhd_hevc = MediaProbe(
+        path=Path("b.mp4"),
+        size_bytes=20_000_000,
+        duration_sec=10.0,
+        width=3840,
+        height=2160,
+        codec_name="hevc",
+    )
+    assert should_skip_video_smart(uhd_hevc, opts) is None
+
+
+def test_android_motion_photo_detect_and_strip(tmp_path: Path) -> None:
+    src = tmp_path / "PXL_20250101_001.MP.jpg"
+    dst = tmp_path / "stripped.jpg"
+    raw_jpg = tmp_path / "base.jpg"
+
+    Image.new("RGB", (64, 64), color=(120, 180, 220)).save(raw_jpg, format="JPEG")
+    jpg_bytes = raw_jpg.read_bytes()
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + (b"\xaa" * 4096)
+    src.write_bytes(jpg_bytes + fake_mp4)
+
+    info = detect_android_motion_photo(src)
+    assert info is not None
+    assert info["is_motion_photo"] is True
+    assert info["embedded_video_bytes"] == len(fake_mp4)
+
+    res = strip_android_motion_photo(src, dst)
+    assert res["still_bytes"] > 0
+    assert res["stripped_video_bytes"] >= 4096
+    assert detect_android_motion_photo(dst) is None
+    with Image.open(dst) as im:
+        assert im.size == (64, 64)
+
+
+def test_external_mirror_trash_restore_and_purge(tmp_path: Path) -> None:
+    root = tmp_path / "media"
+    (root / "2024").mkdir(parents=True)
+    (root / "2024" / "a.mov").write_bytes(b"video-a")
+    (root / "2024" / "b.mov").write_bytes(b"video-b")
+
+    backend = VolumeBackend(root)
+    backend.move_to_mirror_trash("2024/a.mov")
+    backend.move_to_mirror_trash("2024/b.mov")
+    assert not (root / "2024" / "a.mov").exists()
+
+    trash = backend.list_mirror_trash()
+    assert len(trash) == 2
+
+    backend.restore_from_mirror_trash("2024/a.mov")
+    assert (root / "2024" / "a.mov").exists()
+    assert len(backend.list_mirror_trash()) == 1
+
+    purged = backend.purge_mirror_trash(older_than_days=None)
+    assert purged["deleted_files"] == 1
+    assert len(backend.list_mirror_trash()) == 0
+
+
+@pytest.mark.asyncio
+async def test_undo_external_job_and_dry_run_report(tmp_path: Path) -> None:
+    root = tmp_path / "share"
+    (root / "2024").mkdir(parents=True)
+    orig = root / "2024" / "clip.mov"
+    conv = root / "2024" / "clip_h265.mp4"
+    orig.write_bytes(b"original-video-bytes")
+    conv.write_bytes(b"smaller")
+
+    backend = VolumeBackend(root)
+    backend.move_to_mirror_trash("2024/clip.mov")
+
+    db = Database(tmp_path / "test.db")
+    temp_mgr = TempManager(tmp_path / ".temp")
+    guard = LoadGuard(db=db)
+    pipeline = PipelineManager(db, temp_mgr, guard)
+
+    job_id = db.create_job("external", "Share1", "immichslim_default", dry_run=False, total_items=1)
+    db.record_asset(
+        {
+            "job_id": job_id,
+            "mode": "external",
+            "action_type": "video_convert",
+            "user_or_share": "Share1",
+            "profile_id": "immichslim_default",
+            "original_path": "2024/clip.mov",
+            "new_path": "2024/clip_h265.mp4",
+            "original_size": 20,
+            "new_size": 7,
+            "bytes_saved": 13,
+            "hdr_flag": True,
+            "status": "success",
+            "dry_run": False,
+        }
+    )
+    db.update_job(job_id, status="completed", succeeded_items=1, bytes_saved=13)
+
+    report = db.build_job_report(job_id)
+    assert report["hdr_videos"] == 1
+    assert report["estimated_saved_bytes"] == 13
+
+    cfg = RootConfig(
+        external_sources=[
+            ExternalSourceConfig(id="s1", name="Share1", source_type="volume", volume_path=str(root))
+        ]
+    )
+    undo_res = await pipeline.undo_job(cfg, job_id)
+    assert undo_res["restored_count"] == 1
+    assert orig.exists()
+    assert not conv.exists()
+    assert db.is_already_processed("external", original_path="2024/clip.mov", action_type="video_convert") is False
+    db.close()
+
+
+def test_visual_comparison_ssim_psnr(tmp_path: Path) -> None:
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    src = tmp_path / "orig.png"
+    dst = tmp_path / "conv.jpg"
+    work = tmp_path / "work"
+    work.mkdir()
+
+    Image.new("RGB", (128, 128), color=(40, 120, 200)).save(src, format="PNG")
+    Image.new("RGB", (128, 128), color=(41, 120, 199)).save(dst, format="JPEG", quality=90)
+
+    res = generate_visual_comparison(src, dst, "photo", work)
+    assert res["before_data_url"].startswith("data:image/png;base64,")
+    assert res["after_data_url"].startswith("data:image/png;base64,")
+    assert res["ssim"] is not None and res["ssim"] > 0.95
+    assert res["psnr_db"] is not None and res["psnr_db"] > 30.0
+
+
+@pytest.mark.asyncio
+async def test_load_guard_checks_immich_job_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    guard = LoadGuard()
+
+    async def fake_probe(_cfg: LoadGuardConfig) -> LoadReading:
+        return LoadReading(load_1m=2.0, status="green", paused=False)
+
+    q_counts = iter([80, 10])
+
+    async def fake_queue() -> int:
+        return next(q_counts)
+
+    async def fast_sleep(_sec: float) -> None:
+        return None
+
+    guard.probe = fake_probe  # type: ignore[method-assign]
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    events: list[bool] = []
+
+    async def on_change(paused: bool, _r: LoadReading) -> None:
+        events.append(paused)
+
+    cfg = LoadGuardConfig(
+        enabled=True,
+        max_load_threshold=8.0,
+        poll_interval_sec=2,
+        check_immich_jobs=True,
+        max_immich_queued_jobs=50,
+    )
+    await guard.wait_if_overloaded(cfg, on_state_change=on_change, immich_queue_fn=fake_queue)
+    assert events == [True, False]

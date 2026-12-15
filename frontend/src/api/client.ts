@@ -85,6 +85,39 @@ export const api = {
     const qs = new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString();
     return request<{ launchd_plist: string; cron_line: string; install_hint: string }>(`/api/schedule/generate?${qs}`);
   },
+  listJobs: (limit = 30) => request<any[]>(`/api/jobs?limit=${limit}`),
+  undoJob: (jobId: string) =>
+    request<{ ok: boolean; job_id: string; restored_count: number; errors: string[] }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/undo`,
+      { method: 'POST' }
+    ),
+  listExternalTrash: (sourceId: string) =>
+    request<{ source_id: string; items: any[]; count: number; total_bytes: number }>(
+      `/api/external/trash?source_id=${encodeURIComponent(sourceId)}`
+    ),
+  restoreExternalTrash: (source_id: string, rel_paths: string[]) =>
+    request<{ ok: boolean; restored: string[] }>('/api/external/trash/restore', {
+      method: 'POST',
+      body: JSON.stringify({ source_id, rel_paths }),
+    }),
+  purgeExternalTrash: (source_id: string, older_than_days: number | null) =>
+    request<{ ok: boolean; deleted_files: number; freed_bytes: number }>('/api/external/trash/purge', {
+      method: 'POST',
+      body: JSON.stringify({ source_id, older_than_days }),
+    }),
+  visualPreview: (payload: {
+    mode: 'internal' | 'external';
+    item_id: string;
+    media_type: 'photo' | 'video';
+    user_id?: string;
+    source_id?: string;
+    filename: string;
+    profile_id?: string;
+  }) =>
+    request<any>('/api/inspector/visual-preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function formatBytes(bytes: number): string {

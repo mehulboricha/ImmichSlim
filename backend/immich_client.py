@@ -183,6 +183,8 @@ class ImmichClient:
         file_modified_at: str,
         is_favorite: bool = False,
         live_photo_video_id: str | None = None,
+        sidecar_bytes: bytes | None = None,
+        sidecar_filename: str = "sidecar.xmp",
     ) -> dict[str, Any]:
         mime_type, _ = mimetypes.guess_type(str(file_path))
         if not mime_type:
@@ -202,7 +204,9 @@ class ImmichClient:
 
         async with httpx.AsyncClient(timeout=600.0) as client:
             with file_path.open("rb") as fh:
-                files = {"assetData": (file_path.name, fh, mime_type)}
+                files: dict[str, Any] = {"assetData": (file_path.name, fh, mime_type)}
+                if sidecar_bytes:
+                    files["sidecarData"] = (sidecar_filename, sidecar_bytes, "application/xml")
                 resp = await client.post(
                     f"{self.api_url}/assets",
                     headers={"x-api-key": self.api_key, "Accept": "application/json"},
@@ -263,6 +267,35 @@ class ImmichClient:
             resp = await client.post(f"{self.api_url}/libraries/{library_id}/scan", headers=self._headers())
             resp.raise_for_status()
 
+    async def get_queued_job_count(self) -> int:
+        """Query GET /api/jobs to count active + waiting Immich background jobs."""
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(f"{self.api_url}/jobs", headers=self._headers())
+            resp.raise_for_status()
+            data = resp.json()
+            total = 0
+            for q in data.values() if isinstance(data, dict) else []:
+                if isinstance(q, dict):
+                    counts = q.get("jobCounts") or {}
+                    total += int(counts.get("active", 0)) + int(counts.get("waiting", 0))
+            return total
+
+    async def get_stack(self, stack_id: str) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(f"{self.api_url}/stacks/{stack_id}", headers=self._headers())
+            resp.raise_for_status()
+            return resp.json()
+
+    async def create_stack(self, asset_ids: list[str]) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{self.api_url}/stacks",
+                headers=self._headers(),
+                json={"assetIds": asset_ids},
+            )
+            resp.raise_for_status()
+            return resp.json()
+
 
 def classify_internal_candidates(
     assets: list[dict[str, Any]],
@@ -289,6 +322,8 @@ def classify_internal_candidates(
         aid = asset.get("id", "")
         if aid in linked_live_video_ids:
             continue  # Handled via parent still asset's Live Photo rule
+        if asset.get("deviceId") == "ImmichSlim":
+            continue  # Already optimized & uploaded by ImmichSlim
 
         atype = str(asset.get("type", "")).upper()  # IMAGE | VIDEO
         filename = asset.get("originalFileName") or Path(asset.get("originalPath", "")).name
@@ -298,6 +333,12 @@ def classify_internal_candidates(
 
         live_vid_id = asset.get("livePhotoVideoId")
         is_live = bool(live_vid_id)
+        fn_lower = filename.lower()
+        is_android_motion = (
+            atype == "IMAGE"
+            and not is_live
+            and (fn_lower.endswith(".mp.jpg") or fn_lower.startswith("mvimg"))
+        )
         live_vid_asset = asset_by_id.get(live_vid_id) if live_vid_id else None
         live_vid_size = int(((live_vid_asset or {}).get("exifInfo") or {}).get("fileSizeInByte") or 0)
 
@@ -313,16 +354,21 @@ def classify_internal_candidates(
             continue
         if media_filter == "hdr" and not (atype == "VIDEO" and is_hdr_video):
             continue
-        if media_filter == "live" and not is_live:
+        if media_filter == "live" and not (is_live or is_android_motion):
             continue
 
-        eligible_live_strip = is_live and (age_days >= live_age_threshold)
+        eligible_live_strip = (
+            is_live or (is_android_motion and profile.live_photo.include_android_motion_photos)
+        ) and (age_days >= live_age_threshold)
         media_kind = "photo" if atype == "IMAGE" else "video"
         skip_reason = evaluate_profile_skip_reason(filename, media_kind, profile)
         eligible_convert = (age_days >= global_age_days) and (skip_reason is None)
 
         if not eligible_live_strip and not eligible_convert:
             continue
+
+        stack_info = asset.get("stack") or {}
+        stack_id = stack_info.get("id") or asset.get("stackId") or ""
 
         candidates.append(
             {
@@ -336,6 +382,7 @@ def classify_internal_candidates(
                 "age_days": round(age_days, 1),
                 "size_bytes": file_size,
                 "is_live_photo": is_live,
+                "is_android_motion_photo": is_android_motion,
                 "live_photo_video_id": live_vid_id or "",
                 "live_photo_video_size": live_vid_size,
                 "eligible_live_strip": eligible_live_strip,
@@ -343,6 +390,10 @@ def classify_internal_candidates(
                 "is_hdr": is_hdr_video,
                 "is_favorite": bool(asset.get("isFavorite", False)),
                 "is_archived": bool(asset.get("isArchived", False)),
+                "rating": exif.get("rating"),
+                "stack_id": stack_id,
+                "is_stacked": bool(stack_id),
+                "has_sidecar": bool(asset.get("sidecarPath")),
                 "description": exif.get("description") or "",
                 "file_created_at": asset.get("fileCreatedAt") or "",
                 "file_modified_at": asset.get("fileModifiedAt") or "",

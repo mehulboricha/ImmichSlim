@@ -1,16 +1,45 @@
-import React, { useState } from 'react';
-import { ArrowRight, CheckCircle2, FileSearch } from 'lucide-react';
-import { formatBytes } from '../api/client';
-import type { HistoryRecord } from '../types';
+import React, { useEffect, useState } from 'react';
+import { ArrowRight, CheckCircle2, Eye, FileSearch, Sparkles } from 'lucide-react';
+import { api, formatBytes } from '../api/client';
+import type { CandidateItem, HistoryRecord } from '../types';
 
 interface MetadataInspectorTabProps {
   history: HistoryRecord[];
+  visualTarget?: { item: CandidateItem; profileId: string } | null;
 }
 
-export const MetadataInspectorTab: React.FC<MetadataInspectorTabProps> = ({ history }) => {
+export const MetadataInspectorTab: React.FC<MetadataInspectorTabProps> = ({
+  history,
+  visualTarget,
+}) => {
   const succeeded = history.filter((h) => h.status === 'success');
   const [selectedId, setSelectedId] = useState<number>(succeeded[0]?.id || 0);
   const record = succeeded.find((h) => h.id === selectedId) || succeeded[0];
+
+  const [visLoading, setVisLoading] = useState(false);
+  const [visError, setVisError] = useState('');
+  const [visData, setVisData] = useState<any>(null);
+  const [splitPct, setSplitPct] = useState(50);
+
+  useEffect(() => {
+    if (!visualTarget) return;
+    const { item, profileId } = visualTarget;
+    setVisLoading(true);
+    setVisError('');
+    api
+      .visualPreview({
+        mode: item.mode,
+        item_id: item.id,
+        media_type: item.media_type,
+        user_id: item.user_id || '',
+        source_id: item.source_id || '',
+        filename: item.filename,
+        profile_id: profileId,
+      })
+      .then((res) => setVisData(res))
+      .catch((err) => setVisError(err.message))
+      .finally(() => setVisLoading(false));
+  }, [visualTarget]);
 
   const orig = record?.original_meta || {};
   const conv = record?.new_meta || {};
@@ -49,10 +78,10 @@ export const MetadataInspectorTab: React.FC<MetadataInspectorTabProps> = ({ hist
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-white flex items-center gap-2">
-            <FileSearch className="w-5 h-5 text-indigo-400" /> Metadata Diff Inspector
+            <FileSearch className="w-5 h-5 text-indigo-400" /> Metadata &amp; Visual Quality Inspector
           </h1>
           <p className="text-xs text-slate-400">
-            Side-by-side verification of size savings, HDR 10-bit preservation, QuickTime timezone offsets, GPS, and Live Photo pairing
+            Interactive Before/After split-slider + SSIM/PSNR quality verification and side-by-side metadata diff
           </p>
         </div>
 
@@ -71,9 +100,92 @@ export const MetadataInspectorTab: React.FC<MetadataInspectorTabProps> = ({ hist
         )}
       </div>
 
+      {/* Interactive Before / After Visual Quality Preview + SSIM/PSNR */}
+      {(visLoading || visError || visData) && (
+        <div className="glass-card p-5 space-y-4 border-indigo-500/30">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <Eye className="w-4 h-4 text-indigo-400" /> Visual Before / After Quality Preview
+            </h3>
+            {visData && (
+              <div className="flex items-center gap-2 text-xs flex-wrap">
+                <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                  {formatBytes(visData.original_size)} -&gt; {formatBytes(visData.new_size)} ({visData.savings_pct}% saved)
+                </span>
+                {visData.ssim != null && (
+                  <span className="px-2.5 py-1 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                    SSIM: <strong>{visData.ssim}</strong>
+                  </span>
+                )}
+                {visData.psnr_db != null && (
+                  <span className="px-2.5 py-1 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                    PSNR: <strong>{visData.psnr_db} dB</strong>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {visLoading && (
+            <div className="p-8 text-center text-xs text-slate-400">
+              <Sparkles className="w-5 h-5 text-indigo-400 animate-spin mx-auto mb-2" />
+              Converting sample in ./.temp and computing SSIM/PSNR metrics...
+            </div>
+          )}
+          {visError && (
+            <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+              Visual preview failed: {visError}
+            </div>
+          )}
+          {visData && visData.before_data_url && visData.after_data_url && (
+            <div className="space-y-3">
+              <div className="relative w-full max-w-3xl mx-auto aspect-video rounded-xl overflow-hidden bg-slate-950 border border-slate-800 select-none">
+                <img
+                  src={visData.after_data_url}
+                  alt="Converted"
+                  className="absolute inset-0 w-full h-full object-contain"
+                />
+                <div
+                  className="absolute inset-0 overflow-hidden"
+                  style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
+                >
+                  <img
+                    src={visData.before_data_url}
+                    alt="Original"
+                    className="w-full h-full object-contain"
+                  />
+                </div>
+                <div
+                  className="absolute top-0 bottom-0 w-0.5 bg-indigo-400 shadow-lg"
+                  style={{ left: `${splitPct}%` }}
+                />
+                <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/70 text-[10px] text-slate-200">
+                  Original ({visData.original_filename})
+                </span>
+                <span className="absolute top-2 right-2 px-2 py-0.5 rounded bg-indigo-600/80 text-[10px] text-white">
+                  Converted ({visData.converted_filename})
+                </span>
+              </div>
+              <div className="max-w-3xl mx-auto flex items-center gap-3 text-xs text-slate-400">
+                <span>Original</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={splitPct}
+                  onChange={(e) => setSplitPct(Number(e.target.value))}
+                  className="flex-1 accent-indigo-500"
+                />
+                <span>Converted</span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {!record ? (
         <div className="glass-card p-12 text-center text-sm text-slate-500">
-          Run a conversion or Live Photo strip batch to inspect side-by-side metadata verification diffs here.
+          Click <strong>Test / Visual Test</strong> on any asset in Internal or External Library, or run a batch to inspect metadata diffs here.
         </div>
       ) : (
         <div className="glass-card p-6 space-y-5">
