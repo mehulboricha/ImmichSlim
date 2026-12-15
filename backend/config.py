@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "data" / "config.yaml"
@@ -231,17 +231,42 @@ class LoadGuardConfig(BaseModel):
     poll_interval_sec: int = Field(default=10, ge=2, le=300)
     check_immich_jobs: bool = False
     max_immich_queued_jobs: int = Field(default=50, ge=1, le=5000)
-    immich_admin_url: str = ""
-    immich_admin_api_key: str = ""
 
 
 class ImmichUserConfig(BaseModel):
     id: str = Field(default_factory=lambda: f"user-{uuid.uuid4().hex[:8]}")
     name: str
-    server_url: str
+    user_type: Literal["admin", "standard"] = "standard"
     api_key: str = ""
     enabled: bool = True
+    server_url: str = ""
+    instance_id: str = ""
+    instance_name: str = ""
     is_admin: bool | None = None
+
+
+class ImmichInstanceConfig(BaseModel):
+    id: str = Field(default_factory=lambda: f"inst-{uuid.uuid4().hex[:8]}")
+    name: str = "Primary Immich"
+    server_url: str = "http://YOUR_IMMICH_SERVER:2283"
+    enabled: bool = True
+    active_profile_id: str = "immichslim_default"
+    profile_override: ConversionProfile | None = None
+    load_guard: LoadGuardConfig = Field(default_factory=LoadGuardConfig)
+    users: list[ImmichUserConfig] = Field(default_factory=list)
+
+    def get_effective_profile(
+        self,
+        cfg: RootConfig,
+        profile_id_override: str | None = None,
+    ) -> ConversionProfile:
+        if profile_id_override and profile_id_override != "__instance__":
+            if self.profile_override and profile_id_override == self.profile_override.id:
+                return self.profile_override
+            return cfg.get_profile(profile_id_override)
+        if self.profile_override is not None:
+            return self.profile_override
+        return cfg.get_profile(self.active_profile_id)
 
 
 class ExternalSourceConfig(BaseModel):
@@ -259,6 +284,7 @@ class ExternalSourceConfig(BaseModel):
         default_factory=lambda: ["immich_data", "@eaDir", ".Trash", "_ImmichSlim_Trash", "#recycle"]
     )
     trash_mode: Literal["mirror_trash", "direct_delete"] = "mirror_trash"
+    immich_instance_id: str = ""
     immich_library_id: str = ""
     trigger_immich_scan: bool = False
     immich_admin_url: str = ""
@@ -296,10 +322,65 @@ class RootConfig(BaseModel):
     auth: AuthConfig = Field(default_factory=AuthConfig)
     performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
     load_guard: LoadGuardConfig = Field(default_factory=LoadGuardConfig)
-    immich_users: list[ImmichUserConfig] = Field(default_factory=list)
+    immich_instances: list[ImmichInstanceConfig] = Field(default_factory=list)
     external_sources: list[ExternalSourceConfig] = Field(default_factory=list)
     notifications: NotificationConfig = Field(default_factory=NotificationConfig)
     custom_profiles: list[ConversionProfile] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_users(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        legacy_users = out.pop("immich_users", None)
+        if legacy_users and not out.get("immich_instances"):
+            grouped: dict[str, dict[str, Any]] = {}
+            legacy_lg = out.get("load_guard")
+            first_inst = True
+            for raw_u in legacy_users:
+                if hasattr(raw_u, "model_dump"):
+                    u_dict = raw_u.model_dump()
+                elif isinstance(raw_u, dict):
+                    u_dict = dict(raw_u)
+                else:
+                    continue
+                url = str(u_dict.get("server_url") or "http://YOUR_IMMICH_SERVER:2283").strip().rstrip("/")
+                key = url.lower()
+                if key not in grouped:
+                    inst_idx = len(grouped) + 1
+                    inst_name = "Primary Immich" if inst_idx == 1 else f"Immich Instance {inst_idx}"
+                    lg_dict = (
+                        (legacy_lg.model_dump() if hasattr(legacy_lg, "model_dump") else dict(legacy_lg))
+                        if (first_inst and legacy_lg)
+                        else LoadGuardConfig().model_dump()
+                    )
+                    first_inst = False
+                    grouped[key] = {
+                        "id": f"inst-{uuid.uuid4().hex[:8]}",
+                        "name": inst_name,
+                        "server_url": url,
+                        "enabled": True,
+                        "load_guard": lg_dict,
+                        "users": [],
+                    }
+                if "user_type" not in u_dict:
+                    u_dict["user_type"] = "admin" if u_dict.get("is_admin") is True else "standard"
+                grouped[key]["users"].append(u_dict)
+            out["immich_instances"] = list(grouped.values())
+        return out
+
+    @model_validator(mode="after")
+    def _sync_instance_users(self) -> RootConfig:
+        for inst in self.immich_instances:
+            clean_url = inst.server_url.strip().rstrip("/")
+            for u in inst.users:
+                u.server_url = clean_url
+                u.instance_id = inst.id
+                u.instance_name = inst.name
+                if u.is_admin is True and u.user_type == "standard":
+                    u.user_type = "admin"
+        return self
 
     def all_profiles(self) -> list[ConversionProfile]:
         builtins = get_builtin_profiles()
@@ -313,6 +394,87 @@ class RootConfig(BaseModel):
             if p.id == pid:
                 return p
         return get_builtin_profiles()[0]
+
+    def get_instance(self, instance_id: str) -> ImmichInstanceConfig | None:
+        return next((inst for inst in self.immich_instances if inst.id == instance_id), None)
+
+    def iter_immich_users(
+        self, include_disabled: bool = False
+    ) -> list[tuple[ImmichInstanceConfig, ImmichUserConfig]]:
+        pairs: list[tuple[ImmichInstanceConfig, ImmichUserConfig]] = []
+        for inst in self.immich_instances:
+            if not include_disabled and not inst.enabled:
+                continue
+            for u in inst.users:
+                if not include_disabled and not u.enabled:
+                    continue
+                u_copy = u.model_copy(
+                    update={
+                        "server_url": inst.server_url.strip().rstrip("/"),
+                        "instance_id": inst.id,
+                        "instance_name": inst.name,
+                    }
+                )
+                pairs.append((inst, u_copy))
+        return pairs
+
+    def find_user(self, user_id: str) -> tuple[ImmichInstanceConfig, ImmichUserConfig] | None:
+        for inst, u in self.iter_immich_users(include_disabled=True):
+            if u.id == user_id:
+                return inst, u
+        return None
+
+    def find_user_by_name(
+        self, user_name: str, instance_name: str = ""
+    ) -> tuple[ImmichInstanceConfig, ImmichUserConfig] | None:
+        matches = [
+            (inst, u)
+            for inst, u in self.iter_immich_users(include_disabled=True)
+            if u.name == user_name
+        ]
+        if instance_name:
+            for inst, u in matches:
+                if inst.name == instance_name:
+                    return inst, u
+        return matches[0] if matches else None
+
+    @property
+    def immich_users(self) -> list[ImmichUserConfig]:
+        """Flattened read-only view of all instance users with synced server_url."""
+        return [u for _inst, u in self.iter_immich_users(include_disabled=True)]
+
+    def get_primary_load_guard(self) -> tuple[ImmichInstanceConfig | None, LoadGuardConfig]:
+        for inst in self.immich_instances:
+            if inst.enabled and inst.load_guard.enabled:
+                return inst, inst.load_guard
+        for inst in self.immich_instances:
+            if inst.enabled:
+                return inst, inst.load_guard
+        if self.immich_instances:
+            return self.immich_instances[0], self.immich_instances[0].load_guard
+        return None, self.load_guard
+
+    def resolve_item_profile(
+        self,
+        mode: str,
+        item: dict[str, Any],
+        fallback_profile: ConversionProfile,
+        use_instance_profiles: bool = False,
+    ) -> ConversionProfile:
+        if not use_instance_profiles:
+            return fallback_profile
+        inst: ImmichInstanceConfig | None = None
+        if mode == "internal":
+            found = self.find_user(item.get("user_id", ""))
+            if found:
+                inst = found[0]
+            elif item.get("instance_id"):
+                inst = self.get_instance(str(item.get("instance_id")))
+        else:
+            ext = next((e for e in self.external_sources if e.id == item.get("source_id", "")), None)
+            if ext and ext.immich_instance_id:
+                inst = self.get_instance(ext.immich_instance_id)
+        return inst.get_effective_profile(self) if inst is not None else fallback_profile
 
 
 def resolve_live_photo_age_days(global_age_days: int, live_opts: LivePhotoOptions) -> int:
@@ -399,11 +561,13 @@ def mask_config(cfg: RootConfig) -> dict[str, Any]:
         data["auth"]["session_secret"] = MASK_PREFIX
     if data["load_guard"]["ssh_password"]:
         data["load_guard"]["ssh_password"] = _mask_secret(data["load_guard"]["ssh_password"])
-    if data["load_guard"].get("immich_admin_api_key"):
-        data["load_guard"]["immich_admin_api_key"] = _mask_secret(data["load_guard"]["immich_admin_api_key"])
-    for u in data["immich_users"]:
-        if u.get("api_key"):
-            u["api_key"] = _mask_secret(u["api_key"])
+    for inst in data.get("immich_instances", []):
+        lg = inst.get("load_guard") or {}
+        if lg.get("ssh_password"):
+            lg["ssh_password"] = _mask_secret(lg["ssh_password"])
+        for u in inst.get("users", []):
+            if u.get("api_key"):
+                u["api_key"] = _mask_secret(u["api_key"])
     for ext in data["external_sources"]:
         if ext.get("smb_password"):
             ext["smb_password"] = _mask_secret(ext["smb_password"])
@@ -425,13 +589,16 @@ def merge_masked_secrets(incoming: RootConfig, existing: RootConfig) -> RootConf
         merged.auth.session_secret = existing.auth.session_secret
     if _is_masked(merged.load_guard.ssh_password):
         merged.load_guard.ssh_password = existing.load_guard.ssh_password
-    if _is_masked(merged.load_guard.immich_admin_api_key):
-        merged.load_guard.immich_admin_api_key = existing.load_guard.immich_admin_api_key
 
-    existing_users = {u.id: u for u in existing.immich_users}
-    for u in merged.immich_users:
-        if _is_masked(u.api_key) and u.id in existing_users:
-            u.api_key = existing_users[u.id].api_key
+    existing_instances = {inst.id: inst for inst in existing.immich_instances}
+    all_existing_users = {u.id: u for _inst, u in existing.iter_immich_users(include_disabled=True)}
+    for inst in merged.immich_instances:
+        prev_inst = existing_instances.get(inst.id)
+        if prev_inst and _is_masked(inst.load_guard.ssh_password):
+            inst.load_guard.ssh_password = prev_inst.load_guard.ssh_password
+        for u in inst.users:
+            if _is_masked(u.api_key) and u.id in all_existing_users:
+                u.api_key = all_existing_users[u.id].api_key
 
     existing_ext = {e.id: e for e in existing.external_sources}
     for ext in merged.external_sources:
@@ -448,26 +615,55 @@ def merge_masked_secrets(incoming: RootConfig, existing: RootConfig) -> RootConf
     return merged
 
 
+def resolve_instance_admin_credentials(
+    instance: ImmichInstanceConfig,
+) -> tuple[str, str, str] | None:
+    """Resolve an Admin API (server_url, api_key, label) strictly from one ImmichInstanceConfig."""
+    url = instance.server_url.strip().rstrip("/")
+    if not url:
+        return None
+    for u in instance.users:
+        if u.enabled and u.api_key and (u.user_type == "admin" or u.is_admin is True) and u.is_admin is not False:
+            return url, u.api_key, f"{instance.name} · {u.name} (Admin)"
+    for u in instance.users:
+        if u.enabled and u.api_key and u.user_type == "admin":
+            return url, u.api_key, f"{instance.name} · {u.name} (Admin)"
+    return None
+
+
 def resolve_admin_immich_credentials(
     cfg: RootConfig,
-    override_lg: LoadGuardConfig | None = None,
+    instance: ImmichInstanceConfig | None = None,
+    external_source: ExternalSourceConfig | None = None,
 ) -> tuple[str, str, str] | None:
-    """Resolve an Immich Admin API (server_url, api_key, source_label) for admin-only endpoints like /api/jobs."""
-    lg = override_lg or cfg.load_guard
-    if lg.immich_admin_url and lg.immich_admin_api_key:
-        return lg.immich_admin_url, lg.immich_admin_api_key, "Load Guard Admin Key"
+    """Resolve Immich Admin API (server_url, api_key, source_label) for /api/jobs or External Library scans."""
+    if instance is not None:
+        return resolve_instance_admin_credentials(instance)
 
-    for u in cfg.immich_users:
-        if u.enabled and u.api_key and u.is_admin is True:
-            return u.server_url, u.api_key, f"Admin User ({u.name})"
+    if external_source is not None:
+        if external_source.immich_instance_id:
+            linked = cfg.get_instance(external_source.immich_instance_id)
+            if linked:
+                creds = resolve_instance_admin_credentials(linked)
+                if creds:
+                    return creds
+        if external_source.immich_admin_url and external_source.immich_admin_api_key:
+            return (
+                external_source.immich_admin_url,
+                external_source.immich_admin_api_key,
+                f"External Source ({external_source.name})",
+            )
+        return None
+
+    for inst in cfg.immich_instances:
+        if inst.enabled:
+            creds = resolve_instance_admin_credentials(inst)
+            if creds:
+                return creds
 
     for ext in cfg.external_sources:
         if ext.immich_admin_url and ext.immich_admin_api_key:
             return ext.immich_admin_url, ext.immich_admin_api_key, f"External Source ({ext.name})"
-
-    for u in cfg.immich_users:
-        if u.enabled and u.api_key and u.is_admin is None:
-            return u.server_url, u.api_key, f"Untested User ({u.name})"
 
     return None
 

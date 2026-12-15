@@ -16,7 +16,9 @@ import httpx
 from backend.config import (
     ConversionProfile,
     ExternalSourceConfig,
+    ImmichInstanceConfig,
     ImmichUserConfig,
+    LoadGuardConfig,
     RootConfig,
     build_output_filename,
     resolve_admin_immich_credentials,
@@ -156,6 +158,7 @@ class PipelineManager:
         data = self.state.to_dict()
         data["temp"] = self.temp_mgr.get_stats()
         data["load"] = self.load_guard.latest.to_dict()
+        data["instance_loads"] = list(self.load_guard.instance_readings.values())
         await self._broadcast("state", data)
 
     def pause(self) -> None:
@@ -191,6 +194,7 @@ class PipelineManager:
         strip_live_only: bool = False,
         trigger_external_scan: bool = False,
         source_name: str = "",
+        use_instance_profiles: bool = False,
     ) -> str:
         if self.state.running:
             raise RuntimeError("A processing job is already running")
@@ -202,7 +206,7 @@ class PipelineManager:
         job_id = self.db.create_job(
             mode=mode,
             source_name=source_name or mode,
-            profile_id=profile.id,
+            profile_id="__instance__" if use_instance_profiles else profile.id,
             dry_run=dry_run,
             total_items=len(items),
         )
@@ -210,18 +214,28 @@ class PipelineManager:
             running=True,
             job_id=job_id,
             mode=mode,
-            profile_id=profile.id,
+            profile_id="__instance__" if use_instance_profiles else profile.id,
             dry_run=dry_run,
             total=len(items),
         )
         await self.log(
             "info",
-            f"Started {mode} batch ({len(items)} items) | profile={profile.name} | dry_run={dry_run} | strip_live_only={strip_live_only}",
+            f"Started {mode} batch ({len(items)} items) | profile={'Instance Profiles' if use_instance_profiles else profile.name} | dry_run={dry_run} | strip_live_only={strip_live_only}",
         )
         await self.emit_state()
 
         self._current_task = asyncio.create_task(
-            self._run_batch(cfg, mode, items, profile, dry_run, strip_live_only, trigger_external_scan, job_id)
+            self._run_batch(
+                cfg,
+                mode,
+                items,
+                profile,
+                dry_run,
+                strip_live_only,
+                trigger_external_scan,
+                job_id,
+                use_instance_profiles=use_instance_profiles,
+            )
         )
         return job_id
 
@@ -235,10 +249,11 @@ class PipelineManager:
         strip_live_only: bool,
         trigger_external_scan: bool,
         job_id: str,
+        use_instance_profiles: bool = False,
     ) -> None:
         photo_sem = asyncio.Semaphore(cfg.performance.photo_workers)
         video_sem = asyncio.Semaphore(cfg.performance.video_workers)
-        users_by_id = {u.id: u for u in cfg.immich_users}
+        users_by_id = {u.id: (inst, u) for inst, u in cfg.iter_immich_users(include_disabled=True)}
         ext_by_id = {e.id: e for e in cfg.external_sources}
         touched_ext_sources: set[str] = set()
 
@@ -246,24 +261,32 @@ class PipelineManager:
             if self.power_guard.start(cfg.performance.prevent_mac_sleep):
                 await self.log("info", "macOS caffeinate active — preventing system sleep during batch")
 
-        async def _immich_queue_count() -> int:
-            creds = resolve_admin_immich_credentials(cfg)
+        async def _immich_queue_count(
+            inst: ImmichInstanceConfig | None = None,
+            ext_cfg: ExternalSourceConfig | None = None,
+        ) -> int:
+            creds = resolve_admin_immich_credentials(cfg, instance=inst, external_source=ext_cfg)
             if not creds:
                 return 0
             url, key, _label = creds
             return await ImmichClient(url, key).get_queued_job_count()
 
-        async def _load_state_cb(is_paused: bool, reading: LoadReading) -> None:
-            self.state.paused_by_load = is_paused
-            if is_paused:
-                reason = reading.error or f"{reading.load_1m} >= {cfg.load_guard.max_load_threshold}"
-                await self.log("warn", f"Paused — Waiting for Server Load ({reason})")
-            else:
-                await self.log(
-                    "info",
-                    f"Server Load recovered ({reading.load_1m} < {cfg.load_guard.max_load_threshold}) — resuming workers",
-                )
-            await self.emit_state()
+        def _make_load_cb(threshold: float, label: str = ""):
+            prefix = f"[{label}] " if label else ""
+
+            async def _cb(is_paused: bool, reading: LoadReading) -> None:
+                self.state.paused_by_load = is_paused
+                if is_paused:
+                    reason = reading.error or f"{reading.load_1m} >= {threshold}"
+                    await self.log("warn", f"{prefix}Paused — Waiting for Server Load ({reason})")
+                else:
+                    await self.log(
+                        "info",
+                        f"{prefix}Server Load recovered ({reading.load_1m} < {threshold}) — resuming workers",
+                    )
+                await self.emit_state()
+
+            return _cb
 
         async def _process_one(idx: int, item: dict[str, Any]) -> None:
             if self._stop_event.is_set():
@@ -296,8 +319,11 @@ class PipelineManager:
                     await self.emit_state()
                     await asyncio.sleep(15)
 
+                eff_profile = cfg.resolve_item_profile(
+                    mode, item, profile, use_instance_profiles=use_instance_profiles
+                )
                 # Resume check (skip items already completed in a real run)
-                if item.get("eligible_live_strip") and (profile.live_photo.policy == "strip" or strip_live_only):
+                if item.get("eligible_live_strip") and (eff_profile.live_photo.policy == "strip" or strip_live_only):
                     action_type = "android_motion_strip" if item.get("is_android_motion_photo") else "live_photo_strip"
                 else:
                     action_type = "video_convert" if item.get("media_type") == "video" else "photo_convert"
@@ -314,37 +340,59 @@ class PipelineManager:
                     return
 
                 try:
-                    await self.load_guard.wait_if_overloaded(
-                        cfg.load_guard,
-                        stop_event=self._stop_event,
-                        on_state_change=_load_state_cb,
-                        immich_queue_fn=_immich_queue_count if cfg.load_guard.check_immich_jobs else None,
-                    )
-                    if self._stop_event.is_set():
-                        return
-
                     if mode == "internal":
-                        user = users_by_id.get(item.get("user_id", ""))
-                        if not user:
+                        pair = users_by_id.get(item.get("user_id", ""))
+                        if not pair:
                             raise RuntimeError(f"Immich user {item.get('user_id')} not found")
+                        inst, user = pair
+                        item_lg = inst.load_guard
+                        item_label = inst.name
+                        item_q_fn = (lambda i=inst: _immich_queue_count(inst=i)) if item_lg.check_immich_jobs else None
+                        load_cb = _make_load_cb(item_lg.max_load_threshold, item_label)
+                        await self.load_guard.wait_if_overloaded(
+                            item_lg,
+                            stop_event=self._stop_event,
+                            on_state_change=load_cb,
+                            immich_queue_fn=item_q_fn,
+                        )
+                        if self._stop_event.is_set():
+                            return
                         await self._process_internal_item(
                             cfg,
                             user,
                             item,
-                            profile,
+                            eff_profile,
                             dry_run,
                             strip_live_only,
                             job_id,
                             worker,
-                            _load_state_cb,
-                            _immich_queue_count if cfg.load_guard.check_immich_jobs else None,
+                            load_cb,
+                            item_q_fn,
+                            item_lg,
                         )
                     else:
                         ext_cfg = ext_by_id.get(item.get("source_id", ""))
                         if not ext_cfg:
                             raise RuntimeError(f"External source {item.get('source_id')} not found")
+                        linked_inst = cfg.get_instance(ext_cfg.immich_instance_id) if ext_cfg.immich_instance_id else None
+                        item_lg = linked_inst.load_guard if linked_inst else cfg.get_primary_load_guard()[1]
+                        item_label = linked_inst.name if linked_inst else ext_cfg.name
+                        item_q_fn = (
+                            (lambda i=linked_inst, e=ext_cfg: _immich_queue_count(inst=i, ext_cfg=e))
+                            if item_lg.check_immich_jobs
+                            else None
+                        )
+                        load_cb = _make_load_cb(item_lg.max_load_threshold, item_label)
+                        await self.load_guard.wait_if_overloaded(
+                            item_lg,
+                            stop_event=self._stop_event,
+                            on_state_change=load_cb,
+                            immich_queue_fn=item_q_fn,
+                        )
+                        if self._stop_event.is_set():
+                            return
                         await self._process_external_item(
-                            cfg, ext_cfg, item, profile, dry_run, strip_live_only, job_id, worker, _load_state_cb
+                            cfg, ext_cfg, item, eff_profile, dry_run, strip_live_only, job_id, worker, load_cb
                         )
                         touched_ext_sources.add(ext_cfg.id)
 
@@ -358,7 +406,7 @@ class PipelineManager:
                             "mode": mode,
                             "action_type": action_type,
                             "user_or_share": item.get("user_name") or item.get("source_name") or "",
-                            "profile_id": profile.id,
+                            "profile_id": eff_profile.id,
                             "original_id": item.get("id", ""),
                             "original_path": item.get("original_path", ""),
                             "original_size": item.get("size_bytes", 0),
@@ -388,13 +436,19 @@ class PipelineManager:
             if mode == "external" and trigger_external_scan and not dry_run and not self._stop_event.is_set():
                 for sid in touched_ext_sources:
                     ext_cfg = ext_by_id.get(sid)
-                    if ext_cfg and ext_cfg.immich_library_id and ext_cfg.immich_admin_url and ext_cfg.immich_admin_api_key:
+                    if not ext_cfg or not ext_cfg.immich_library_id:
+                        continue
+                    creds = resolve_admin_immich_credentials(cfg, external_source=ext_cfg)
+                    if creds:
+                        scan_url, scan_key, _lbl = creds
+                        linked_inst = cfg.get_instance(ext_cfg.immich_instance_id) if ext_cfg.immich_instance_id else None
+                        scan_lg = linked_inst.load_guard if linked_inst else cfg.get_primary_load_guard()[1]
                         await self.load_guard.wait_if_overloaded(
-                            cfg.load_guard,
+                            scan_lg,
                             stop_event=self._stop_event,
-                            on_state_change=_load_state_cb,
+                            on_state_change=_make_load_cb(scan_lg.max_load_threshold, ext_cfg.name),
                         )
-                        client = ImmichClient(ext_cfg.immich_admin_url, ext_cfg.immich_admin_api_key)
+                        client = ImmichClient(scan_url, scan_key)
                         await client.trigger_library_scan(ext_cfg.immich_library_id)
                         await self.log("info", f"Triggered Immich External Library scan for {ext_cfg.name}")
 
@@ -505,7 +559,9 @@ class PipelineManager:
         worker: WorkerState,
         load_cb: Any,
         immich_queue_fn: Any = None,
+        load_guard_cfg: LoadGuardConfig | None = None,
     ) -> None:
+        active_lg = load_guard_cfg or cfg.get_primary_load_guard()[1]
         client = ImmichClient(user.server_url, user.api_key)
         asset_id = item["id"]
         filename = item["filename"]
@@ -555,7 +611,7 @@ class PipelineManager:
                         new_size = dst_local.stat().st_size
                         bytes_saved = max(0, orig_size - new_size)
                         await self.load_guard.wait_if_overloaded(
-                            cfg.load_guard, self._stop_event, load_cb, immich_queue_fn=immich_queue_fn
+                            active_lg, self._stop_event, load_cb, immich_queue_fn=immich_queue_fn
                         )
                         new_id = await self._upload_and_transfer_immich_asset(client, asset_id, dst_local, item)
                         await client.trash_assets([asset_id])
@@ -589,7 +645,7 @@ class PipelineManager:
             mov_size = int(item.get("live_photo_video_size") or 0)
             if not dry_run and mov_id:
                 await self.load_guard.wait_if_overloaded(
-                    cfg.load_guard, self._stop_event, load_cb, immich_queue_fn=immich_queue_fn
+                    active_lg, self._stop_event, load_cb, immich_queue_fn=immich_queue_fn
                 )
                 await client.strip_live_photo_companion(asset_id, mov_id)
             self.state.succeeded += 1
@@ -753,7 +809,7 @@ class PipelineManager:
             worker.stage = "Load Check"
             await self.emit_state()
             await self.load_guard.wait_if_overloaded(
-                cfg.load_guard, self._stop_event, load_cb, immich_queue_fn=immich_queue_fn
+                active_lg, self._stop_event, load_cb, immich_queue_fn=immich_queue_fn
             )
 
             worker.stage = "Upload/Write"
@@ -1158,12 +1214,12 @@ class PipelineManager:
         errors: list[str] = []
 
         if job["mode"] == "internal":
-            users_by_name = {u.name: u for u in cfg.immich_users}
             for rec in records:
-                user = users_by_name.get(rec.get("user_or_share", ""))
-                if not user:
+                pair = cfg.find_user_by_name(rec.get("user_or_share", ""))
+                if not pair:
                     errors.append(f"User {rec.get('user_or_share')} missing in config")
                     continue
+                _inst, user = pair
                 client = ImmichClient(user.server_url, user.api_key)
                 try:
                     if rec.get("original_id"):

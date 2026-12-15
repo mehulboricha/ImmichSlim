@@ -10,10 +10,11 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { api, formatBytes } from '../api/client';
-import type { CandidateItem, ConversionProfile, ExternalSourceConfig } from '../types';
+import type { CandidateItem, ConversionProfile, ExternalSourceConfig, ImmichInstanceConfig } from '../types';
 
 interface ExternalLibraryTabProps {
   sources: ExternalSourceConfig[];
+  instances: ImmichInstanceConfig[];
   profiles: ConversionProfile[];
   activeProfileId: string;
   dryRun: boolean;
@@ -32,6 +33,7 @@ interface ExternalLibraryTabProps {
 
 export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
   sources,
+  instances,
   profiles,
   activeProfileId,
   dryRun,
@@ -45,7 +47,7 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
   const [globalAgeDays, setGlobalAgeDays] = useState(365);
   const [liveAgeMode, setLiveAgeMode] = useState<'same_as_global' | 'immediate' | 'custom_days'>('same_as_global');
   const [liveCustomDays, setLiveCustomDays] = useState(30);
-  const [profileId, setProfileId] = useState(activeProfileId);
+  const [profileId, setProfileId] = useState(instances.length > 0 ? '__instance__' : activeProfileId);
   const [triggerScan, setTriggerScan] = useState(true);
   const [tree, setTree] = useState<any[]>([]);
   const [candidates, setCandidates] = useState<CandidateItem[]>([]);
@@ -147,11 +149,15 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
             className="input-field w-auto py-1.5 text-xs"
           >
             <option value="all">All Enabled Sources ({sources.filter((s) => s.enabled).length})</option>
-            {sources.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name} ({s.source_type === 'smb' ? `SMB: ${s.smb_host}` : s.volume_path})
-              </option>
-            ))}
+            {sources.map((s) => {
+              const linked = instances.find((inst) => inst.id === s.immich_instance_id);
+              return (
+                <option key={s.id} value={s.id}>
+                  {linked ? `[${linked.name}] ` : ''}
+                  {s.name} ({s.source_type === 'smb' ? `SMB: ${s.smb_host}` : s.volume_path})
+                </option>
+              );
+            })}
           </select>
 
           <select
@@ -159,6 +165,9 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
             onChange={(e) => setProfileId(e.target.value)}
             className="input-field w-auto py-1.5 text-xs"
           >
+            {instances.length > 0 && (
+              <option value="__instance__">Profile: Auto (Instance / Global)</option>
+            )}
             {profiles.map((p) => (
               <option key={p.id} value={p.id}>
                 Profile: {p.name}

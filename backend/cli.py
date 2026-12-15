@@ -8,7 +8,7 @@ import copy
 import sys
 from typing import Any
 
-from backend.config import ConfigManager
+from backend.config import ConfigManager, ConversionProfile
 from backend.database import Database
 from backend.external_source import scan_external_candidates
 from backend.immich_client import ImmichClient, classify_internal_candidates
@@ -40,35 +40,43 @@ async def _run_cli(args: argparse.Namespace) -> int:
     pipeline = PipelineManager(db, temp_mgr, load_guard)
 
     try:
-        profile = copy.deepcopy(cfg.get_profile(args.profile))
-        if args.live_age_mode:
-            profile.live_photo.age_mode = args.live_age_mode
-        if args.live_custom_days is not None:
-            profile.live_photo.custom_age_days = args.live_custom_days
+        use_inst_profiles = args.profile is None
+        fallback_profile = copy.deepcopy(cfg.get_profile(args.profile))
+
+        def _prep_prof(p: ConversionProfile) -> ConversionProfile:
+            out = copy.deepcopy(p)
+            if args.live_age_mode:
+                out.live_photo.age_mode = args.live_age_mode
+            if args.live_custom_days is not None:
+                out.live_photo.custom_age_days = args.live_custom_days
+            return out
+
+        profile = _prep_prof(fallback_profile)
         age_days = cfg.performance.global_age_days if args.age_days is None else args.age_days
         dry_run = bool(args.dry_run)
 
         items: list[dict[str, Any]] = []
         if args.mode == "internal":
-            for u in cfg.immich_users:
-                if not u.enabled:
+            for inst, u in cfg.iter_immich_users():
+                if args.source and args.source != u.id and args.source != u.name and args.source != inst.id and args.source != inst.name:
                     continue
-                if args.source and args.source != u.id and args.source != u.name:
-                    continue
+                eff_prof = _prep_prof(inst.get_effective_profile(cfg)) if use_inst_profiles else profile
                 client = ImmichClient(u.server_url, u.api_key)
                 assets = await client.search_internal_assets()
-                items.extend(classify_internal_candidates(assets, u, age_days, profile))
+                items.extend(classify_internal_candidates(assets, u, age_days, eff_prof))
         elif args.mode == "external":
             for src in cfg.external_sources:
                 if not src.enabled:
                     continue
                 if args.source and args.source != src.id and args.source != src.name:
                     continue
+                linked = cfg.get_instance(src.immich_instance_id) if src.immich_instance_id else None
+                eff_prof = _prep_prof(linked.get_effective_profile(cfg)) if (use_inst_profiles and linked) else profile
                 items.extend(
                     scan_external_candidates(
                         src,
                         global_age_days=age_days,
-                        profile=profile,
+                        profile=eff_prof,
                         temp_dir=temp_mgr.temp_dir,
                     )
                 )
@@ -93,6 +101,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
             strip_live_only=args.strip_live_only,
             trigger_external_scan=args.trigger_scan,
             source_name=f"cli:{args.mode}",
+            use_instance_profiles=use_inst_profiles,
         )
         if pipeline._current_task:
             await pipeline._current_task

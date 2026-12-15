@@ -24,24 +24,35 @@ performance:
   min_savings_percent: 10.0
   global_age_days: 365
 
-load_guard:
-  enabled: true
-  method: "http" # "http" or "ssh"
-  http_url: "http://YOUR_SERVER_IP:9095/load"
-  ssh_host: "YOUR_SERVER_IP"
-  ssh_port: 22
-  ssh_user: "pi"
-  ssh_key_path: "~/.ssh/id_ed25519"
-  ssh_password: ""
-  max_load_threshold: 8.0
-  poll_interval_sec: 10
-
-immich_users:
-  - id: "user-1"
-    name: "Primary User"
+immich_instances:
+  - id: "inst-primary"
+    name: "Home Pi Immich"
     server_url: "http://YOUR_IMMICH_SERVER:2283"
-    api_key: "YOUR_IMMICH_API_KEY"
     enabled: true
+    load_guard:
+      enabled: true
+      method: "http" # "http" or "ssh"
+      http_url: "http://YOUR_SERVER_IP:9095/load"
+      ssh_host: "YOUR_SERVER_IP"
+      ssh_port: 22
+      ssh_user: "pi"
+      ssh_key_path: "~/.ssh/id_ed25519"
+      ssh_password: ""
+      max_load_threshold: 8.0
+      poll_interval_sec: 10
+      check_immich_jobs: false
+      max_immich_queued_jobs: 50
+    users:
+      - id: "user-1"
+        name: "Primary Admin"
+        user_type: "admin" # "admin" or "standard"
+        api_key: "YOUR_IMMICH_ADMIN_API_KEY"
+        enabled: true
+      - id: "user-2"
+        name: "Family Member"
+        user_type: "standard"
+        api_key: "YOUR_IMMICH_USER_API_KEY"
+        enabled: true
 
 external_sources:
   - id: "ext-1"
@@ -60,10 +71,9 @@ external_sources:
       - "_ImmichSlim_Trash"
       - "#recycle"
     trash_mode: "mirror_trash" # "mirror_trash" (_ImmichSlim_Trash) or "direct_delete"
+    immich_instance_id: "inst-primary"
     immich_library_id: ""
     trigger_immich_scan: false
-    immich_admin_url: ""
-    immich_admin_api_key: ""
     enabled: false
 
 notifications:

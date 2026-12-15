@@ -76,14 +76,13 @@ class LoadGuard:
     def __init__(self, db: Any | None = None) -> None:
         self.db = db
         self.latest = LoadReading()
+        self.instance_readings: dict[str, dict[str, Any]] = {}
         self._is_paused_by_load = False
 
-    async def probe(self, cfg: LoadGuardConfig) -> LoadReading:
+    async def _run_probe(self, cfg: LoadGuardConfig, record_db: bool = True) -> LoadReading:
         now = datetime.now(timezone.utc).isoformat()
         if not cfg.enabled:
-            reading = LoadReading(status="disabled", paused=False, method=cfg.method, checked_at=now)
-            self.latest = reading
-            return reading
+            return LoadReading(status="disabled", paused=False, method=cfg.method, checked_at=now)
 
         try:
             if cfg.method == "http":
@@ -102,21 +101,45 @@ class LoadGuard:
                 method=cfg.method,
                 checked_at=now,
             )
-            self.latest = reading
-            self._is_paused_by_load = paused
-            if self.db is not None:
+            if record_db and self.db is not None:
                 self.db.record_load_sample(l1, l5, l15, paused)
             return reading
         except Exception as exc:
-            reading = LoadReading(
+            err_msg = str(exc).strip() or type(exc).__name__
+            return LoadReading(
                 status="error",
                 paused=False,
                 method=cfg.method,
-                error=str(exc),
+                error=err_msg,
                 checked_at=now,
             )
+
+    async def probe(self, cfg: LoadGuardConfig, record_db: bool = True) -> LoadReading:
+        reading = await self._run_probe(cfg, record_db=record_db)
+        self.latest = reading
+        self._is_paused_by_load = reading.paused
+        return reading
+
+    async def probe_instance(
+        self,
+        instance_id: str,
+        instance_name: str,
+        cfg: LoadGuardConfig,
+        update_primary: bool = False,
+        record_db: bool = True,
+    ) -> LoadReading:
+        reading = await self._run_probe(cfg, record_db=record_db)
+        self.instance_readings[instance_id] = {
+            "instance_id": instance_id,
+            "instance_name": instance_name,
+            "reading": reading.to_dict(),
+            "threshold": cfg.max_load_threshold,
+            "enabled": cfg.enabled,
+        }
+        if update_primary:
             self.latest = reading
-            return reading
+            self._is_paused_by_load = reading.paused
+        return reading
 
     async def _probe_http(self, cfg: LoadGuardConfig) -> tuple[float, float | None, float | None]:
         if not cfg.http_url or "YOUR_SERVER_IP" in cfg.http_url:

@@ -57,6 +57,7 @@ ImmichSlim/
 │           ├── ProcessingStudioTab.tsx
 │           ├── MetadataInspectorTab.tsx
 │           ├── SettingsTab.tsx
+│           ├── ProfileOptionsEditor.tsx
 │           ├── HistoryTab.tsx
 │           ├── LiveStripConfirmModal.tsx
 │           └── LoginScreen.tsx       # Built-in authentication screen (default ImmichSlim / ImmichSlim)
@@ -133,7 +134,7 @@ ImmichSlim/
 ## 5. Dual-Mode Processing & Live Photo Safety
 
 ### Mode 1: Internal Library (`backend/immich_client.py`)
-- Multi-user config (`id`, `name`, `server_url`, `api_key`, `enabled`).
+- Multi-instance & multi-user architecture (`ImmichInstanceConfig` -> nested `ImmichUserConfig` with `id`, `name`, `user_type`: `admin` | `standard`, `api_key`, `enabled`), inheriting the instance's `server_url`, per-instance `active_profile_id` / `profile_override`, per-instance `LoadGuardConfig`, and linked `ExternalSourceConfig` shares (`immich_instance_id`). Legacy flat `immich_users` + global `load_guard` configs auto-migrate on load into `immich_instances`.
 - Queries `POST /api/search/metadata` with `isExternal: false` and enforces `is_internal_asset()` client-side (`isExternal`, `isTrashed`, `isOffline` excluded).
 - Independent Live Photo age evaluation via `resolve_live_photo_age_days(global_age_days, live_opts)` supporting `same_as_global`, `immediate` (0 days), and `custom_days`.
 - API-Safe Live Photo Strip: `PUT /api/assets/{still_id}` with `{"livePhotoVideoId": null}`, followed by `DELETE /api/assets` with `{"ids": [live_video_id], "force": false}`.
@@ -142,7 +143,7 @@ ImmichSlim/
 - Android Motion Photo stripping (`backend/motion_photo.py`): detects trailing MP4 boxes inside `.MP.jpg` / `MVIMG*.jpg` and strips cleanly while clearing `GCamera` XMP tags.
 - One-Click Batch Rollback (`POST /api/jobs/{job_id}/undo`) and External `_ImmichSlim_Trash` Review/Restore/Purge Manager (`/api/external/trash*`).
 - Rich Dry-Run Pre-Flight Impact Report (`GET /api/jobs/{job_id}/report`) with category breakdown and historical FPS runtime estimate.
-- Optional Immich Server Job-Queue Guard (`check_immich_jobs` polling `GET /api/jobs`) integrated into `LoadGuard`; resolves Admin API key via dedicated Load Guard Admin fields, `is_admin=True` user (auto-detected via `GET /api/users/me`), or External Source Admin key.
+- Optional Immich Server Job-Queue Guard (`check_immich_jobs` polling `GET /api/jobs`) integrated per-instance into `LoadGuard`; automatically resolves the Admin user (`user_type == "admin"` / `isAdmin=true` via `GET /api/users/me`) configured inside that same `ImmichInstanceConfig`.
 
 ### Mode 2: External Library (`backend/external_source.py`)
 - Supports both `SmbBackend` (`smbprotocol`) and `VolumeBackend` (`/Volumes/...`).
@@ -158,8 +159,8 @@ ImmichSlim/
 
 ## 6. Smart Server Load Guard (`backend/load_guard.py`)
 
-- Configurable HTTP endpoint (`http://YOUR_SERVER_IP:9095/load`) or SSH (`asyncssh`, `/proc/loadavg`).
-- Threshold default `8.00`, poll interval `10s`, toggleable enable/disable.
+- Configured **per Immich Instance** inside Settings → Immich Instances (plus a standalone fallback Load Guard for unlinked External Sources): HTTP endpoint (`http://YOUR_SERVER_IP:9095/load`) or SSH (`asyncssh`, `/proc/loadavg`), plus optional `/api/jobs` queue cap auto-resolved from that Instance's `Admin` user.
+- Threshold default `8.00`, poll interval `10s`, toggleable enable/disable per instance.
 - Green `< 5.0`, Amber `5.0–7.99`, Red `>= 8.00 — Auto-Paused`.
 - Pauses workers (`Paused — Waiting for Server Load`) without failing jobs, resuming strictly when 1m load `< max_load_threshold`.
 

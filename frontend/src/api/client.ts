@@ -1,4 +1,12 @@
-import type { AuthStatus, ConversionProfile, ExternalSourceConfig, ImmichUserConfig, LoadGuardConfig, RootConfig } from '../types';
+import type {
+  AuthStatus,
+  ConversionProfile,
+  ExternalSourceConfig,
+  ImmichInstanceConfig,
+  ImmichUserConfig,
+  LoadGuardConfig,
+  RootConfig,
+} from '../types';
 
 let unauthorizedHandler: (() => void) | null = null;
 
@@ -69,8 +77,12 @@ export const api = {
   getTempStats: () => request<any>('/api/temp/stats'),
   cleanTemp: () => request<any>('/api/temp/clean', { method: 'POST' }),
   getLoadStatus: () => request<any>('/api/load/status'),
-  testLoadGuard: (lg: LoadGuardConfig) =>
-    request<any>('/api/load/test', { method: 'POST', body: JSON.stringify(lg) }),
+  testLoadGuard: (
+    payload:
+      | LoadGuardConfig
+      | { instance_id?: string; instance?: ImmichInstanceConfig; load_guard?: LoadGuardConfig }
+  ) =>
+    request<any>('/api/load/test', { method: 'POST', body: JSON.stringify(payload) }),
   getDashboardStats: () => request<any>('/api/dashboard/stats'),
   testImmichUser: (user: ImmichUserConfig) =>
     request<any>('/api/internal/users/test', { method: 'POST', body: JSON.stringify(user) }),

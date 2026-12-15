@@ -11,10 +11,10 @@ import {
   Square,
 } from 'lucide-react';
 import { api, formatBytes } from '../api/client';
-import type { CandidateItem, ConversionProfile, ImmichUserConfig } from '../types';
+import type { CandidateItem, ConversionProfile, ImmichInstanceConfig } from '../types';
 
 interface InternalLibraryTabProps {
-  users: ImmichUserConfig[];
+  instances: ImmichInstanceConfig[];
   profiles: ConversionProfile[];
   activeProfileId: string;
   dryRun: boolean;
@@ -29,7 +29,7 @@ interface InternalLibraryTabProps {
 }
 
 export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
-  users,
+  instances,
   profiles,
   activeProfileId,
   dryRun,
@@ -37,12 +37,13 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   onRequireLiveConfirm,
   onVisualCompare,
 }) => {
+  const [selectedInstance, setSelectedInstance] = useState('all');
   const [selectedUser, setSelectedUser] = useState('all');
   const [mediaFilter, setMediaFilter] = useState('all');
   const [globalAgeDays, setGlobalAgeDays] = useState(365);
   const [liveAgeMode, setLiveAgeMode] = useState<'same_as_global' | 'immediate' | 'custom_days'>('same_as_global');
   const [liveCustomDays, setLiveCustomDays] = useState(30);
-  const [profileId, setProfileId] = useState(activeProfileId);
+  const [profileId, setProfileId] = useState(instances.length > 0 ? '__instance__' : activeProfileId);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [loading, setLoading] = useState(false);
   const [candidates, setCandidates] = useState<CandidateItem[]>([]);
@@ -50,6 +51,17 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   const [scanErrors, setScanErrors] = useState<any[]>([]);
   const [liveMovBytes, setLiveMovBytes] = useState(0);
 
+  const enabledInstances = instances.filter((i) => i.enabled);
+  const users = instances.flatMap((inst) =>
+    (inst.users || []).map((u) => ({
+      ...u,
+      instance_id: inst.id,
+      instance_name: inst.name,
+      instance_enabled: inst.enabled,
+    }))
+  );
+  const visibleUsers =
+    selectedInstance === 'all' ? users : users.filter((u) => u.instance_id === selectedInstance);
   const selectedProfile = profiles.find((p) => p.id === profileId) || profiles[0];
 
   const handleScan = async () => {
@@ -57,6 +69,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
     setScanErrors([]);
     try {
       const res = await api.scanInternal({
+        instance_id: selectedInstance,
         user_id: selectedUser,
         media_filter: mediaFilter,
         global_age_days: globalAgeDays,
@@ -127,6 +140,9 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
             onChange={(e) => setProfileId(e.target.value)}
             className="input-field w-auto py-1.5 text-xs"
           >
+            {instances.length > 0 && (
+              <option value="__instance__">Profile: Auto (Per-Instance)</option>
+            )}
             {profiles.map((p) => (
               <option key={p.id} value={p.id}>
                 Profile: {p.name}
@@ -143,8 +159,43 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
       {/* Filters & Age Controls */}
       <div className="glass-card p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* User Filter Pills */}
-          <div className="flex items-center gap-1.5 flex-wrap">
+          {/* Instance & User Filter Pills */}
+          <div className="flex items-center gap-2 flex-wrap">
+            {instances.length > 1 && (
+              <div className="flex items-center gap-1.5 flex-wrap pr-2 border-r border-slate-800">
+                <span className="text-xs text-slate-400">Instances:</span>
+                <button
+                  onClick={() => {
+                    setSelectedInstance('all');
+                    setSelectedUser('all');
+                  }}
+                  className={`px-2.5 py-1 rounded-full text-xs font-medium transition ${
+                    selectedInstance === 'all'
+                      ? 'bg-cyan-600 text-white'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  All ({enabledInstances.length})
+                </button>
+                {instances.map((inst) => (
+                  <button
+                    key={inst.id}
+                    onClick={() => {
+                      setSelectedInstance(inst.id);
+                      setSelectedUser('all');
+                    }}
+                    className={`px-2.5 py-1 rounded-full text-xs font-medium transition ${
+                      selectedInstance === inst.id
+                        ? 'bg-cyan-600 text-white'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {inst.name}
+                  </button>
+                ))}
+              </div>
+            )}
+
             <span className="text-xs text-slate-400 mr-1">Users:</span>
             <button
               onClick={() => setSelectedUser('all')}
@@ -154,9 +205,9 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
                   : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
               }`}
             >
-              All Users ({users.filter((u) => u.enabled).length})
+              All Users ({visibleUsers.filter((u) => u.enabled && u.instance_enabled).length})
             </button>
-            {users.map((u) => (
+            {visibleUsers.map((u) => (
               <button
                 key={u.id}
                 onClick={() => setSelectedUser(u.id)}
@@ -166,6 +217,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
                     : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
                 }`}
               >
+                {instances.length > 1 && selectedInstance === 'all' ? `${u.instance_name} · ` : ''}
                 {u.name}
               </button>
             ))}
@@ -333,7 +385,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
       {/* Results Grid or List */}
       {candidates.length === 0 ? (
         <div className="glass-card p-12 text-center text-sm text-slate-500">
-          Configure an Immich user in Settings and click <strong>Scan Internal Assets</strong> to preview eligible media.
+          Configure an Immich Instance &amp; user in Settings and click <strong>Scan Internal Assets</strong> to preview eligible media.
         </div>
       ) : viewMode === 'grid' ? (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
@@ -386,6 +438,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
                   <p className="text-xs font-medium text-slate-200 truncate">{c.filename}</p>
                   <div className="flex justify-between items-center text-[11px] text-slate-400">
                     <span>
+                      {instances.length > 1 && c.instance_name ? `${c.instance_name} · ` : ''}
                       {c.user_name} {c.rating ? `· ★${c.rating}` : ''}
                     </span>
                     <div className="flex items-center gap-1.5">

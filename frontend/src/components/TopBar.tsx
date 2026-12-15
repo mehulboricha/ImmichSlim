@@ -1,11 +1,12 @@
 import React from 'react';
 import { Activity, Cpu, FolderKanban, LogOut, ShieldAlert, ShieldCheck, Sparkles, ToggleLeft, ToggleRight } from 'lucide-react';
-import type { ConversionProfile, LoadReading, TempStats } from '../types';
+import type { ConversionProfile, InstanceLoadReading, LoadReading, TempStats } from '../types';
 
 interface TopBarProps {
   load: LoadReading;
   loadThreshold: number;
   loadGuardEnabled: boolean;
+  instanceLoads?: InstanceLoadReading[];
   activeProfile: ConversionProfile;
   defaultEncoder: string;
   tempStats: TempStats;
@@ -22,6 +23,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   load,
   loadThreshold,
   loadGuardEnabled,
+  instanceLoads,
   activeProfile,
   defaultEncoder,
   tempStats,
@@ -33,17 +35,31 @@ export const TopBar: React.FC<TopBarProps> = ({
   onGoTempSettings,
   onLogout,
 }) => {
+  const activeInstLoads = (instanceLoads || []).filter((i) => i.enabled);
+  const anyRed = activeInstLoads.some((i) => i.reading.status === 'red' || i.reading.paused);
+  const anyAmber = activeInstLoads.some((i) => i.reading.status === 'amber');
   const loadVal = load.load_1m;
   const loadColor =
     !loadGuardEnabled || load.status === 'disabled'
       ? 'bg-slate-800/80 border-slate-700 text-slate-400'
-      : load.status === 'red' || pausedByLoad
+      : load.status === 'red' || pausedByLoad || anyRed
       ? 'bg-rose-500/15 border-rose-500/50 text-rose-300'
-      : load.status === 'amber'
+      : load.status === 'amber' || anyAmber
       ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
       : load.status === 'green'
       ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
       : 'bg-slate-800/80 border-slate-700 text-slate-300';
+  const loadTooltip =
+    activeInstLoads.length > 1
+      ? activeInstLoads
+          .map(
+            (i) =>
+              `${i.instance_name}: 1m=${i.reading.load_1m ?? '—'} / ${i.threshold.toFixed(1)} (${i.reading.status})`
+          )
+          .join(' | ')
+      : `1m: ${load.load_1m ?? '—'} | 5m: ${load.load_5m ?? '—'} | 15m: ${load.load_15m ?? '—'} | Threshold: ${loadThreshold.toFixed(2)}${
+          load.error ? ` | Error: ${load.error}` : ''
+        }`;
 
   const encoderLabel =
     activeProfile.video.encoder_engine === 'videotoolbox' && defaultEncoder.includes('videotoolbox')
@@ -74,7 +90,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       <div className="flex items-center gap-2.5 flex-wrap justify-end">
         {/* Live Server Load Gauge */}
         <div
-          title={`1m: ${load.load_1m ?? '—'} | 5m: ${load.load_5m ?? '—'} | 15m: ${load.load_15m ?? '—'} | Threshold: ${loadThreshold.toFixed(2)}`}
+          title={loadTooltip}
           className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-medium ${loadColor}`}
         >
           <Activity className="w-3.5 h-3.5" />

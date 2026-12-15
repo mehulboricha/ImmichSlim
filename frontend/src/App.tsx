@@ -72,8 +72,7 @@ const TAB_ORDER: TabId[] = [
 const SETTINGS_SUBTABS = [
   'profiles',
   'performance',
-  'load_guard',
-  'users',
+  'instances',
   'external',
   'notifications',
   'auth',
@@ -83,7 +82,8 @@ function parseRoute(pathname: string): { tab: TabId; subTab: string } {
   const parts = pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
   const first = parts[0] as TabId | undefined;
   const tab: TabId = first && TAB_ORDER.includes(first) ? first : 'dashboard';
-  const sub = parts[1];
+  const rawSub = parts[1];
+  const sub = rawSub === 'users' || rawSub === 'load_guard' ? 'instances' : rawSub;
   const subTab =
     tab === 'settings' && sub && (SETTINGS_SUBTABS as readonly string[]).includes(sub)
       ? sub
@@ -272,6 +272,19 @@ export default function App() {
 
   const activeProfile =
     profiles.find((p) => p.id === config.app.active_profile_id) || profiles[0];
+  const allUsers = (config.immich_instances || []).flatMap((inst) =>
+    (inst.users || []).map((u) => ({
+      ...u,
+      server_url: inst.server_url,
+      instance_id: inst.id,
+      instance_name: inst.name,
+    }))
+  );
+  const primaryInst =
+    config.immich_instances?.find((i) => i.enabled && i.load_guard.enabled) ||
+    config.immich_instances?.find((i) => i.enabled) ||
+    config.immich_instances?.[0];
+  const primaryLoadGuard = primaryInst ? primaryInst.load_guard : config.load_guard;
 
   const handleToggleDryRun = async () => {
     const next = { ...config, app: { ...config.app, dry_run: !config.app.dry_run } };
@@ -306,8 +319,9 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-obsidian text-slate-100">
       <TopBar
         load={pipeline.load || DEFAULT_LOAD}
-        loadThreshold={config.load_guard.max_load_threshold}
-        loadGuardEnabled={config.load_guard.enabled}
+        loadThreshold={primaryLoadGuard.max_load_threshold}
+        loadGuardEnabled={primaryLoadGuard.enabled}
+        instanceLoads={pipeline.instance_loads}
         activeProfile={activeProfile}
         defaultEncoder={preflight?.default_video_encoder || 'hevc_videotoolbox'}
         tempStats={pipeline.temp || stats?.temp || DEFAULT_TEMP}
@@ -366,7 +380,7 @@ export default function App() {
 
           {activeTab === 'internal' && (
             <InternalLibraryTab
-              users={config.immich_users}
+              instances={config.immich_instances || []}
               profiles={profiles}
               activeProfileId={config.app.active_profile_id}
               dryRun={config.app.dry_run}
@@ -382,6 +396,7 @@ export default function App() {
           {activeTab === 'external' && (
             <ExternalLibraryTab
               sources={config.external_sources}
+              instances={config.immich_instances || []}
               profiles={profiles}
               activeProfileId={config.app.active_profile_id}
               dryRun={config.app.dry_run}
@@ -413,7 +428,7 @@ export default function App() {
               pipeline={pipeline}
               logs={logs}
               loadSamples={loadSamples}
-              loadThreshold={config.load_guard.max_load_threshold}
+              loadThreshold={primaryLoadGuard.max_load_threshold}
             />
           )}
 
@@ -451,7 +466,7 @@ export default function App() {
             <HistoryTab
               history={history}
               jobs={jobs}
-              users={config.immich_users}
+              users={allUsers}
               onRefresh={loadAll}
               onRetryFailed={async (failed) => {
                 if (failed.length === 0) return;
@@ -461,7 +476,7 @@ export default function App() {
                   .map((f) => ({
                     id: f.original_id || f.original_path,
                     mode: firstMode,
-                    user_id: config.immich_users.find((u) => u.name === f.user_or_share)?.id,
+                    user_id: allUsers.find((u) => u.name === f.user_or_share)?.id,
                     user_name: f.user_or_share,
                     source_id: config.external_sources.find((s) => s.name === f.user_or_share)?.id,
                     source_name: f.user_or_share,

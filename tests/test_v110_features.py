@@ -10,6 +10,7 @@ from PIL import Image
 
 from backend.config import (
     ExternalSourceConfig,
+    ImmichInstanceConfig,
     ImmichUserConfig,
     LoadGuardConfig,
     RootConfig,
@@ -231,25 +232,63 @@ async def test_load_guard_checks_immich_job_queue(monkeypatch: pytest.MonkeyPatc
 
 
 def test_resolve_admin_immich_credentials_priority() -> None:
-    std_user = ImmichUserConfig(id="u1", name="Bob", server_url="http://immich:2283", api_key="k1", is_admin=False)
-    adm_user = ImmichUserConfig(id="u2", name="Alice", server_url="http://immich:2283", api_key="k2", is_admin=True)
+    std_user = ImmichUserConfig(id="u1", name="Bob", user_type="standard", api_key="k1", is_admin=False)
+    adm_user = ImmichUserConfig(id="u2", name="Alice", user_type="admin", api_key="k2", is_admin=True)
 
-    # Standard user alone is skipped when explicitly is_admin=False
-    cfg_std_only = RootConfig(immich_users=[std_user])
-    assert resolve_admin_immich_credentials(cfg_std_only) is None
-
-    # Admin user auto-selected over standard user
-    cfg_with_admin = RootConfig(immich_users=[std_user, adm_user])
-    resolved = resolve_admin_immich_credentials(cfg_with_admin)
-    assert resolved == ("http://immich:2283", "k2", "Admin User (Alice)")
-
-    # Dedicated Load Guard Admin Key overrides all
-    cfg_with_dedicated = RootConfig(
-        immich_users=[std_user, adm_user],
-        load_guard=LoadGuardConfig(immich_admin_url="http://adm:2283", immich_admin_api_key="adm-key"),
+    inst_std_only = ImmichInstanceConfig(
+        id="inst-a",
+        name="Instance A",
+        server_url="http://immich-a:2283",
+        users=[std_user],
     )
-    assert resolve_admin_immich_credentials(cfg_with_dedicated) == (
-        "http://adm:2283",
-        "adm-key",
-        "Load Guard Admin Key",
+    inst_with_admin = ImmichInstanceConfig(
+        id="inst-b",
+        name="Instance B",
+        server_url="http://immich-b:2283",
+        users=[std_user.model_copy(update={"id": "u3"}), adm_user],
     )
+    cfg = RootConfig(immich_instances=[inst_std_only, inst_with_admin])
+
+    # Instance-scoped resolution strictly stays within the target instance
+    assert resolve_admin_immich_credentials(cfg, instance=inst_std_only) is None
+    assert resolve_admin_immich_credentials(cfg, instance=inst_with_admin) == (
+        "http://immich-b:2283",
+        "k2",
+        "Instance B · Alice (Admin)",
+    )
+
+    # External source linked to Instance B inherits Instance B's admin user automatically
+    ext = ExternalSourceConfig(id="e1", name="NAS", immich_instance_id="inst-b")
+    assert resolve_admin_immich_credentials(cfg, external_source=ext) == (
+        "http://immich-b:2283",
+        "k2",
+        "Instance B · Alice (Admin)",
+    )
+
+
+def test_per_instance_profile_resolution() -> None:
+    custom_override = get_builtin_profiles()[1].model_copy(deep=True)
+    custom_override.id = "inst1_custom"
+    inst1 = ImmichInstanceConfig(
+        id="inst-1",
+        name="Pi",
+        server_url="http://pi:2283",
+        active_profile_id="max_space_saver",
+        profile_override=custom_override,
+        users=[ImmichUserConfig(id="u1", name="U1", user_type="standard", api_key="k")],
+    )
+    inst2 = ImmichInstanceConfig(
+        id="inst-2",
+        name="NAS",
+        server_url="http://nas:2283",
+        active_profile_id="4k_archival",
+        users=[ImmichUserConfig(id="u2", name="U2", user_type="admin", api_key="k")],
+    )
+    ext2 = ExternalSourceConfig(id="ext-2", name="NAS Share", immich_instance_id="inst-2")
+    cfg = RootConfig(immich_instances=[inst1, inst2], external_sources=[ext2])
+
+    fallback = cfg.get_profile("immichslim_default")
+    assert cfg.resolve_item_profile("internal", {"user_id": "u1"}, fallback, use_instance_profiles=True).id == "inst1_custom"
+    assert cfg.resolve_item_profile("internal", {"user_id": "u2"}, fallback, use_instance_profiles=True).id == "4k_archival"
+    assert cfg.resolve_item_profile("external", {"source_id": "ext-2"}, fallback, use_instance_profiles=True).id == "4k_archival"
+    assert cfg.resolve_item_profile("internal", {"user_id": "u1"}, fallback, use_instance_profiles=False).id == "immichslim_default"

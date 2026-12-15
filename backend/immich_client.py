@@ -393,6 +393,8 @@ def classify_internal_candidates(
                 "mode": "internal",
                 "user_id": user.id,
                 "user_name": user.name,
+                "instance_id": user.instance_id,
+                "instance_name": user.instance_name,
                 "filename": filename,
                 "original_path": asset.get("originalPath", filename),
                 "media_type": media_kind,

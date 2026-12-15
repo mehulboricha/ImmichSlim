@@ -27,11 +27,13 @@ from backend.config import (
     ConfigManager,
     ConversionProfile,
     ExternalSourceConfig,
+    ImmichInstanceConfig,
     ImmichUserConfig,
     LoadGuardConfig,
     RootConfig,
     build_output_filename,
     mask_config,
+    merge_masked_secrets,
     resolve_admin_immich_credentials,
 )
 from backend.database import Database
@@ -73,14 +75,42 @@ def get_runtime() -> AppRuntime:
     return runtime
 
 
+async def _poll_all_load_guards(rt: AppRuntime, cfg: RootConfig) -> None:
+    enabled_insts = [inst for inst in cfg.immich_instances if inst.enabled]
+    if enabled_insts:
+        primary_inst, _ = cfg.get_primary_load_guard()
+        active_ids = {inst.id for inst in enabled_insts}
+        for stale_id in [k for k in list(rt.load_guard.instance_readings) if k not in active_ids]:
+            rt.load_guard.instance_readings.pop(stale_id, None)
+        await asyncio.gather(
+            *(
+                rt.load_guard.probe_instance(
+                    inst.id,
+                    inst.name,
+                    inst.load_guard,
+                    update_primary=bool(primary_inst and inst.id == primary_inst.id),
+                    record_db=bool(primary_inst and inst.id == primary_inst.id),
+                )
+                for inst in enabled_insts
+            )
+        )
+    elif cfg.load_guard.enabled:
+        await rt.load_guard.probe(cfg.load_guard)
+
+
 async def _background_load_poller(rt: AppRuntime) -> None:
     while True:
         try:
             cfg = rt.cfg_mgr.get()
-            if cfg.load_guard.enabled:
-                await rt.load_guard.probe(cfg.load_guard)
-                await rt.pipeline.emit_state()
-            await asyncio.sleep(max(3, cfg.load_guard.poll_interval_sec))
+            await _poll_all_load_guards(rt, cfg)
+            await rt.pipeline.emit_state()
+            intervals = [
+                inst.load_guard.poll_interval_sec
+                for inst in cfg.immich_instances
+                if inst.enabled and inst.load_guard.enabled
+            ]
+            interval = min(intervals) if intervals else cfg.load_guard.poll_interval_sec
+            await asyncio.sleep(max(3, interval))
         except asyncio.CancelledError:
             break
         except Exception:
@@ -383,37 +413,65 @@ def temp_clean() -> dict[str, Any]:
 async def load_status() -> dict[str, Any]:
     rt = get_runtime()
     cfg = rt.cfg_mgr.get()
-    reading = await rt.load_guard.probe(cfg.load_guard)
+    await _poll_all_load_guards(rt, cfg)
+    _primary_inst, primary_lg = cfg.get_primary_load_guard()
     return {
-        "reading": reading.to_dict(),
-        "threshold": cfg.load_guard.max_load_threshold,
+        "reading": rt.load_guard.latest.to_dict(),
+        "threshold": primary_lg.max_load_threshold,
+        "instances": list(rt.load_guard.instance_readings.values()),
         "samples": rt.db.get_recent_load_samples(120),
     }
 
 
 @app.post("/api/load/test")
-async def test_load_guard(cfg: LoadGuardConfig) -> dict[str, Any]:
+async def test_load_guard(body: dict[str, Any]) -> dict[str, Any]:
     rt = get_runtime()
     root_cfg = rt.cfg_mgr.get()
-    existing = root_cfg.load_guard
-    if cfg.ssh_password.startswith("••••"):
-        cfg.ssh_password = existing.ssh_password
-    if cfg.immich_admin_api_key.startswith("••••"):
-        cfg.immich_admin_api_key = existing.immich_admin_api_key
-    reading = await rt.load_guard.probe(cfg)
+    instance_id = body.get("instance_id")
+    raw_instance = body.get("instance")
+    raw_lg = body.get("load_guard") if "load_guard" in body else body
+
+    target_inst: ImmichInstanceConfig | None = None
+    if raw_instance:
+        draft_inst = ImmichInstanceConfig.model_validate(raw_instance)
+        merged_tmp = merge_masked_secrets(RootConfig(immich_instances=[draft_inst]), root_cfg)
+        target_inst = merged_tmp.immich_instances[0]
+        lg_cfg = target_inst.load_guard
+    else:
+        lg_cfg = LoadGuardConfig.model_validate(raw_lg)
+        if instance_id:
+            target_inst = root_cfg.get_instance(str(instance_id))
+            existing_lg = target_inst.load_guard if target_inst else root_cfg.load_guard
+        else:
+            existing_lg = root_cfg.load_guard
+        if lg_cfg.ssh_password.startswith("••••"):
+            lg_cfg.ssh_password = existing_lg.ssh_password
+
+    if target_inst is not None:
+        reading = await rt.load_guard.probe_instance(
+            target_inst.id, target_inst.name, lg_cfg, update_primary=False, record_db=False
+        )
+    else:
+        reading = await rt.load_guard.probe(lg_cfg, record_db=False)
     out = reading.to_dict()
 
-    if cfg.check_immich_jobs:
-        creds = resolve_admin_immich_credentials(root_cfg, override_lg=cfg)
+    if lg_cfg.check_immich_jobs:
+        creds = resolve_admin_immich_credentials(root_cfg, instance=target_inst)
         if not creds:
-            out["immich_queue_status"] = "No Admin API key found (configure one below or test an Admin user)"
+            out["immich_queue_status"] = (
+                "No enabled Admin user configured in this Immich Instance"
+                if target_inst is not None
+                else "No enabled Admin user found across Immich Instances"
+            )
         else:
             url, key, label = creds
             try:
                 client = ImmichClient(url, key)
                 me = await client.test_connection()
                 if not me.get("is_admin"):
-                    out["immich_queue_status"] = f"{label} is a Standard User (isAdmin=false) — /api/jobs requires an Admin API key"
+                    out["immich_queue_status"] = (
+                        f"{label} is a Standard User (isAdmin=false) on Immich — /api/jobs requires an Admin API key"
+                    )
                 else:
                     q_count = await client.get_queued_job_count()
                     out["immich_queue_status"] = f"OK via {label} (Admin verified, {q_count} queued jobs)"
@@ -439,28 +497,58 @@ def dashboard_stats() -> dict[str, Any]:
 @app.post("/api/internal/users/test")
 async def test_immich_user(user: ImmichUserConfig) -> dict[str, Any]:
     rt = get_runtime()
+    cfg_curr = rt.cfg_mgr.get()
     if user.api_key.startswith("••••"):
-        for existing in rt.cfg_mgr.get().immich_users:
-            if existing.id == user.id:
-                user.api_key = existing.api_key
-                break
-    client = ImmichClient(user.server_url, user.api_key)
+        found = cfg_curr.find_user(user.id)
+        if found:
+            user.api_key = found[1].api_key
+    server_url = user.server_url.strip()
+    if not server_url and user.instance_id:
+        inst = cfg_curr.get_instance(user.instance_id)
+        if inst:
+            server_url = inst.server_url.strip()
+    if not server_url:
+        raise HTTPException(status_code=400, detail="Immich Instance Server URL is required")
+
+    client = ImmichClient(server_url, user.api_key)
     try:
         res = await client.test_connection()
-        # Persist detected is_admin status if this user is already saved in config
-        cfg = copy.deepcopy(rt.cfg_mgr.get())
-        for saved_u in cfg.immich_users:
-            if saved_u.id == user.id:
-                saved_u.is_admin = bool(res.get("is_admin", False))
-                rt.cfg_mgr.save(cfg)
-                break
-        return res
+        actual_is_admin = bool(res.get("is_admin", False))
+        detected_type = "admin" if actual_is_admin else "standard"
+        role_mismatch = user.user_type != detected_type
+        # Persist detected is_admin & verified user_type if this user is already saved in config
+        cfg = copy.deepcopy(cfg_curr)
+        saved_match = cfg.find_user(user.id)
+        if saved_match:
+            saved_inst = cfg.get_instance(saved_match[0].id)
+            if saved_inst:
+                for saved_u in saved_inst.users:
+                    if saved_u.id == user.id:
+                        saved_u.is_admin = actual_is_admin
+                        saved_u.user_type = detected_type
+                        rt.cfg_mgr.save(cfg)
+                        break
+        return {**res, "user_type": detected_type, "role_mismatch": role_mismatch}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _apply_live_overrides(
+    prof: ConversionProfile,
+    live_age_mode: str | None,
+    live_custom_days: int | None,
+) -> ConversionProfile:
+    out = copy.deepcopy(prof)
+    if live_age_mode in ("same_as_global", "immediate", "custom_days"):
+        out.live_photo.age_mode = live_age_mode  # type: ignore[assignment]
+    if live_custom_days is not None:
+        out.live_photo.custom_age_days = live_custom_days
+    return out
+
+
 @app.get("/api/internal/scan")
 async def scan_internal(
+    instance_id: str = "all",
     user_id: str = "all",
     media_filter: str = "all",
     global_age_days: int | None = None,
@@ -470,20 +558,18 @@ async def scan_internal(
 ) -> dict[str, Any]:
     rt = get_runtime()
     cfg = rt.cfg_mgr.get()
-    prof = copy.deepcopy(cfg.get_profile(profile_id))
-    if live_age_mode in ("same_as_global", "immediate", "custom_days"):
-        prof.live_photo.age_mode = live_age_mode  # type: ignore[assignment]
-    if live_custom_days is not None:
-        prof.live_photo.custom_age_days = live_custom_days
+    use_inst_prof = not profile_id or profile_id == "__instance__"
+    explicit_prof = None if use_inst_prof else _apply_live_overrides(cfg.get_profile(profile_id), live_age_mode, live_custom_days)
     age_days = cfg.performance.global_age_days if global_age_days is None else global_age_days
 
     all_candidates: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
-    for u in cfg.immich_users:
-        if not u.enabled:
+    for inst, u in cfg.iter_immich_users():
+        if instance_id != "all" and inst.id != instance_id:
             continue
         if user_id != "all" and u.id != user_id:
             continue
+        prof = explicit_prof or _apply_live_overrides(inst.get_effective_profile(cfg), live_age_mode, live_custom_days)
         try:
             client = ImmichClient(u.server_url, u.api_key)
             raw_assets = await client.search_internal_assets()
@@ -492,7 +578,7 @@ async def scan_internal(
             )
             all_candidates.extend(cands)
         except Exception as exc:
-            errors.append({"user": u.name, "error": str(exc)})
+            errors.append({"user": f"{inst.name} · {u.name}", "error": str(exc)})
 
     total_bytes = sum(c.get("size_bytes", 0) for c in all_candidates)
     live_mov_bytes = sum(c.get("live_photo_video_size", 0) for c in all_candidates if c.get("eligible_live_strip"))
@@ -508,9 +594,10 @@ async def scan_internal(
 @app.get("/api/internal/thumbnail/{user_id}/{asset_id}")
 async def proxy_thumbnail(user_id: str, asset_id: str) -> Response:
     rt = get_runtime()
-    user = next((u for u in rt.cfg_mgr.get().immich_users if u.id == user_id), None)
-    if not user:
+    found = rt.cfg_mgr.get().find_user(user_id)
+    if not found:
         raise HTTPException(status_code=404, detail="User not found")
+    _inst, user = found
     try:
         client = ImmichClient(user.server_url, user.api_key)
         content, ctype = await client.fetch_thumbnail(asset_id)
@@ -522,9 +609,10 @@ async def proxy_thumbnail(user_id: str, asset_id: str) -> Response:
 @app.post("/api/internal/restore-trash")
 async def restore_from_trash(req: RestoreTrashRequest) -> dict[str, Any]:
     rt = get_runtime()
-    user = next((u for u in rt.cfg_mgr.get().immich_users if u.id == req.user_id), None)
-    if not user:
+    found = rt.cfg_mgr.get().find_user(req.user_id)
+    if not found:
         raise HTTPException(status_code=404, detail="User not found")
+    _inst, user = found
     client = ImmichClient(user.server_url, user.api_key)
     await client.restore_from_trash(req.asset_ids)
     return {"ok": True, "restored": len(req.asset_ids)}
@@ -572,11 +660,8 @@ def scan_external(
 ) -> dict[str, Any]:
     rt = get_runtime()
     cfg = rt.cfg_mgr.get()
-    prof = copy.deepcopy(cfg.get_profile(profile_id))
-    if live_age_mode in ("same_as_global", "immediate", "custom_days"):
-        prof.live_photo.age_mode = live_age_mode  # type: ignore[assignment]
-    if live_custom_days is not None:
-        prof.live_photo.custom_age_days = live_custom_days
+    use_inst_prof = not profile_id or profile_id == "__instance__"
+    explicit_prof = None if use_inst_prof else _apply_live_overrides(cfg.get_profile(profile_id), live_age_mode, live_custom_days)
     age_days = cfg.performance.global_age_days if global_age_days is None else global_age_days
 
     candidates: list[dict[str, Any]] = []
@@ -586,6 +671,9 @@ def scan_external(
             continue
         if source_id != "all" and src.id != source_id:
             continue
+        linked_inst = cfg.get_instance(src.immich_instance_id) if src.immich_instance_id else None
+        base_prof = linked_inst.get_effective_profile(cfg) if linked_inst else cfg.get_profile(None)
+        prof = explicit_prof or _apply_live_overrides(base_prof, live_age_mode, live_custom_days)
         try:
             cands = scan_external_candidates(
                 src,
@@ -612,7 +700,8 @@ def scan_external(
 async def start_job(req: StartJobRequest) -> dict[str, Any]:
     rt = get_runtime()
     cfg = rt.cfg_mgr.get()
-    prof = cfg.get_profile(req.profile_id)
+    use_inst_prof = not req.profile_id or req.profile_id == "__instance__"
+    prof = cfg.get_profile(None if use_inst_prof else req.profile_id)
     dry_run = cfg.app.dry_run if req.dry_run is None else req.dry_run
     try:
         job_id = await rt.pipeline.start_batch(
@@ -624,6 +713,7 @@ async def start_job(req: StartJobRequest) -> dict[str, Any]:
             strip_live_only=req.strip_live_only,
             trigger_external_scan=req.trigger_external_scan,
             source_name=req.source_name,
+            use_instance_profiles=use_inst_prof,
         )
         return {"ok": True, "job_id": job_id}
     except RuntimeError as exc:
@@ -739,9 +829,10 @@ async def visual_preview(req: VisualPreviewRequest) -> dict[str, Any]:
         dst_local = work_dir / out_name
 
         if req.mode == "internal":
-            user = next((u for u in cfg.immich_users if u.id == req.user_id), None)
-            if not user:
+            found = cfg.find_user(req.user_id)
+            if not found:
                 raise HTTPException(status_code=404, detail="User not found")
+            _inst, user = found
             client = ImmichClient(user.server_url, user.api_key)
             await client.download_original(req.item_id, src_local)
         else:
@@ -844,6 +935,7 @@ async def websocket_events(ws: WebSocket) -> None:
         init_state = rt.pipeline.state.to_dict()
         init_state["temp"] = rt.temp_mgr.get_stats()
         init_state["load"] = rt.load_guard.latest.to_dict()
+        init_state["instance_loads"] = list(rt.load_guard.instance_readings.values())
         await ws.send_text(json.dumps({"type": "state", "data": init_state}))
         for entry in list(rt.pipeline.logs)[-50:]:
             await ws.send_text(json.dumps({"type": "log", "data": entry}))

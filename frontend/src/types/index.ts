@@ -63,13 +63,42 @@ export interface ConversionProfile {
   live_photo: LivePhotoOptions;
 }
 
+export interface LoadGuardConfig {
+  enabled: boolean;
+  method: 'http' | 'ssh';
+  http_url: string;
+  ssh_host: string;
+  ssh_port: number;
+  ssh_user: string;
+  ssh_key_path: string;
+  ssh_password: string;
+  max_load_threshold: number;
+  poll_interval_sec: number;
+  check_immich_jobs: boolean;
+  max_immich_queued_jobs: number;
+}
+
 export interface ImmichUserConfig {
   id: string;
   name: string;
-  server_url: string;
+  user_type: 'admin' | 'standard';
   api_key: string;
   enabled: boolean;
+  server_url?: string;
+  instance_id?: string;
+  instance_name?: string;
   is_admin?: boolean | null;
+}
+
+export interface ImmichInstanceConfig {
+  id: string;
+  name: string;
+  server_url: string;
+  enabled: boolean;
+  active_profile_id: string;
+  profile_override?: ConversionProfile | null;
+  load_guard: LoadGuardConfig;
+  users: ImmichUserConfig[];
 }
 
 export interface ExternalSourceConfig {
@@ -85,28 +114,12 @@ export interface ExternalSourceConfig {
   smb_base_path: string;
   exclusions: string[];
   trash_mode: 'mirror_trash' | 'direct_delete';
+  immich_instance_id?: string;
   immich_library_id: string;
   trigger_immich_scan: boolean;
   immich_admin_url: string;
   immich_admin_api_key: string;
   enabled: boolean;
-}
-
-export interface LoadGuardConfig {
-  enabled: boolean;
-  method: 'http' | 'ssh';
-  http_url: string;
-  ssh_host: string;
-  ssh_port: number;
-  ssh_user: string;
-  ssh_key_path: string;
-  ssh_password: string;
-  max_load_threshold: number;
-  poll_interval_sec: number;
-  check_immich_jobs: boolean;
-  max_immich_queued_jobs: number;
-  immich_admin_url: string;
-  immich_admin_api_key: string;
 }
 
 export interface AuthStatus {
@@ -143,7 +156,7 @@ export interface RootConfig {
     min_battery_percent: number;
   };
   load_guard: LoadGuardConfig;
-  immich_users: ImmichUserConfig[];
+  immich_instances: ImmichInstanceConfig[];
   external_sources: ExternalSourceConfig[];
   notifications: {
     webhook_enabled: boolean;
@@ -165,6 +178,13 @@ export interface LoadReading {
   checked_at: string;
 }
 
+export interface InstanceLoadReading {
+  instance_id: string;
+  instance_name: string;
+  reading: LoadReading;
+  threshold: number;
+  enabled: boolean;
+}
 export interface TempStats {
   temp_dir: string;
   bytes_used: number;
@@ -200,6 +220,7 @@ export interface PipelineState {
   workers: WorkerState[];
   temp?: TempStats;
   load?: LoadReading;
+  instance_loads?: InstanceLoadReading[];
   report?: Record<string, any>;
 }
 
@@ -208,6 +229,8 @@ export interface CandidateItem {
   mode: 'internal' | 'external';
   user_id?: string;
   user_name?: string;
+  instance_id?: string;
+  instance_name?: string;
   source_id?: string;
   source_name?: string;
   filename: string;
