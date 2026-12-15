@@ -70,8 +70,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
                     continue
                 if args.source and args.source != src.id and args.source != src.name:
                     continue
-                linked = cfg.get_instance(src.immich_instance_id) if src.immich_instance_id else None
-                eff_prof = _prep_prof(linked.get_effective_profile(cfg)) if (use_inst_profiles and linked) else profile
+                eff_prof = _prep_prof(src.get_effective_profile(cfg)) if use_inst_profiles else profile
                 items.extend(
                     scan_external_candidates(
                         src,

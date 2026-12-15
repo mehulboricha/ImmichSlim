@@ -245,6 +245,21 @@ class ImmichUserConfig(BaseModel):
     is_admin: bool | None = None
 
 
+def _resolve_effective_profile(
+    cfg: RootConfig,
+    active_profile_id: str,
+    profile_override: ConversionProfile | None,
+    profile_id_override: str | None = None,
+) -> ConversionProfile:
+    if profile_id_override and profile_id_override != "__instance__":
+        if profile_override and profile_id_override == profile_override.id:
+            return profile_override
+        return cfg.get_profile(profile_id_override)
+    if profile_override is not None:
+        return profile_override
+    return cfg.get_profile(active_profile_id)
+
+
 class ImmichInstanceConfig(BaseModel):
     id: str = Field(default_factory=lambda: f"inst-{uuid.uuid4().hex[:8]}")
     name: str = "Primary Immich"
@@ -260,13 +275,9 @@ class ImmichInstanceConfig(BaseModel):
         cfg: RootConfig,
         profile_id_override: str | None = None,
     ) -> ConversionProfile:
-        if profile_id_override and profile_id_override != "__instance__":
-            if self.profile_override and profile_id_override == self.profile_override.id:
-                return self.profile_override
-            return cfg.get_profile(profile_id_override)
-        if self.profile_override is not None:
-            return self.profile_override
-        return cfg.get_profile(self.active_profile_id)
+        return _resolve_effective_profile(
+            cfg, self.active_profile_id, self.profile_override, profile_id_override
+        )
 
 
 class ExternalSourceConfig(BaseModel):
@@ -289,7 +300,23 @@ class ExternalSourceConfig(BaseModel):
     trigger_immich_scan: bool = False
     immich_admin_url: str = ""
     immich_admin_api_key: str = ""
+    active_profile_id: str = "immichslim_default"
+    profile_override: ConversionProfile | None = None
+    load_guard: LoadGuardConfig = Field(default_factory=LoadGuardConfig)
     enabled: bool = True
+
+    def get_effective_profile(
+        self,
+        cfg: RootConfig,
+        profile_id_override: str | None = None,
+    ) -> ConversionProfile:
+        if self.immich_instance_id:
+            inst = cfg.get_instance(self.immich_instance_id)
+            if inst:
+                return inst.get_effective_profile(cfg, profile_id_override)
+        return _resolve_effective_profile(
+            cfg, self.active_profile_id, self.profile_override, profile_id_override
+        )
 
 
 class NotificationConfig(BaseModel):
@@ -450,6 +477,9 @@ class RootConfig(BaseModel):
         for inst in self.immich_instances:
             if inst.enabled:
                 return inst, inst.load_guard
+        for ext in self.external_sources:
+            if ext.enabled and not ext.immich_instance_id and ext.load_guard.enabled:
+                return None, ext.load_guard
         if self.immich_instances:
             return self.immich_instances[0], self.immich_instances[0].load_guard
         return None, self.load_guard
@@ -463,18 +493,12 @@ class RootConfig(BaseModel):
     ) -> ConversionProfile:
         if not use_instance_profiles:
             return fallback_profile
-        inst: ImmichInstanceConfig | None = None
         if mode == "internal":
             found = self.find_user(item.get("user_id", ""))
-            if found:
-                inst = found[0]
-            elif item.get("instance_id"):
-                inst = self.get_instance(str(item.get("instance_id")))
-        else:
-            ext = next((e for e in self.external_sources if e.id == item.get("source_id", "")), None)
-            if ext and ext.immich_instance_id:
-                inst = self.get_instance(ext.immich_instance_id)
-        return inst.get_effective_profile(self) if inst is not None else fallback_profile
+            inst = found[0] if found else (self.get_instance(str(item.get("instance_id"))) if item.get("instance_id") else None)
+            return inst.get_effective_profile(self) if inst is not None else fallback_profile
+        ext = next((e for e in self.external_sources if e.id == item.get("source_id", "")), None)
+        return ext.get_effective_profile(self) if ext is not None else fallback_profile
 
 
 def resolve_live_photo_age_days(global_age_days: int, live_opts: LivePhotoOptions) -> int:
@@ -573,6 +597,9 @@ def mask_config(cfg: RootConfig) -> dict[str, Any]:
             ext["smb_password"] = _mask_secret(ext["smb_password"])
         if ext.get("immich_admin_api_key"):
             ext["immich_admin_api_key"] = _mask_secret(ext["immich_admin_api_key"])
+        ext_lg = ext.get("load_guard") or {}
+        if ext_lg.get("ssh_password"):
+            ext_lg["ssh_password"] = _mask_secret(ext_lg["ssh_password"])
     if data["notifications"].get("webhook_url"):
         url = data["notifications"]["webhook_url"]
         if len(url) > 16:
@@ -608,6 +635,8 @@ def merge_masked_secrets(incoming: RootConfig, existing: RootConfig) -> RootConf
                 ext.smb_password = prev.smb_password
             if _is_masked(ext.immich_admin_api_key):
                 ext.immich_admin_api_key = prev.immich_admin_api_key
+            if _is_masked(ext.load_guard.ssh_password):
+                ext.load_guard.ssh_password = prev.load_guard.ssh_password
 
     if "••••" in merged.notifications.webhook_url and existing.notifications.webhook_url:
         merged.notifications.webhook_url = existing.notifications.webhook_url

@@ -17,6 +17,7 @@ interface ExternalLibraryTabProps {
   instances: ImmichInstanceConfig[];
   profiles: ConversionProfile[];
   activeProfileId: string;
+  globalAgeDays: number;
   dryRun: boolean;
   onToggleExclusion: (sourceId: string, folderName: string) => void;
   onStartJob: (opts: {
@@ -36,6 +37,7 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
   instances,
   profiles,
   activeProfileId,
+  globalAgeDays,
   dryRun,
   onToggleExclusion,
   onStartJob,
@@ -44,11 +46,6 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
 }) => {
   const [selectedSourceId, setSelectedSourceId] = useState(sources[0]?.id || 'all');
   const [mediaFilter, setMediaFilter] = useState('all');
-  const [globalAgeDays, setGlobalAgeDays] = useState(365);
-  const [liveAgeMode, setLiveAgeMode] = useState<'same_as_global' | 'immediate' | 'custom_days'>('same_as_global');
-  const [liveCustomDays, setLiveCustomDays] = useState(30);
-  const [profileId, setProfileId] = useState(instances.length > 0 ? '__instance__' : activeProfileId);
-  const [triggerScan, setTriggerScan] = useState(true);
   const [tree, setTree] = useState<any[]>([]);
   const [candidates, setCandidates] = useState<CandidateItem[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -60,7 +57,20 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
   const [trashMsg, setTrashMsg] = useState('');
 
   const activeSource = sources.find((s) => s.id === selectedSourceId) || sources[0];
-  const selectedProfile = profiles.find((p) => p.id === profileId) || profiles[0];
+  const effectiveProfileId = '__instance__';
+
+  const getItemProfile = (c?: CandidateItem): ConversionProfile | undefined => {
+    const src = c ? sources.find((s) => s.id === c.source_id) : activeSource;
+    const inst = src?.immich_instance_id
+      ? instances.find((i) => i.id === src.immich_instance_id)
+      : undefined;
+    if (inst) {
+      if (inst.profile_override) return inst.profile_override;
+      return profiles.find((p) => p.id === (inst.active_profile_id || activeProfileId)) || profiles[0];
+    }
+    if (src?.profile_override) return src.profile_override;
+    return profiles.find((p) => p.id === (src?.active_profile_id || activeProfileId)) || profiles[0];
+  };
 
   const loadTrash = async () => {
     if (!activeSource) return;
@@ -92,10 +102,7 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
       const res = await api.scanExternal({
         source_id: selectedSourceId || 'all',
         media_filter: mediaFilter,
-        global_age_days: globalAgeDays,
-        live_age_mode: liveAgeMode,
-        live_custom_days: liveCustomDays,
-        profile_id: profileId,
+        profile_id: effectiveProfileId,
       });
       setCandidates(res.candidates || []);
       setErrors(res.errors || []);
@@ -112,17 +119,22 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
 
   const triggerRun = (runDry: boolean, stripLiveOnly: boolean) => {
     if (selectedItems.length === 0) return;
-    const needsLiveConfirm =
-      (stripLiveOnly || selectedProfile?.live_photo.policy === 'strip') &&
-      !selectedProfile?.live_photo.strip_confirmed;
+    const needsLiveConfirm = selectedItems.some((item) => {
+      const prof = getItemProfile(item);
+      return (stripLiveOnly || prof?.live_photo.policy === 'strip') && !prof?.live_photo.strip_confirmed;
+    });
+    const shouldTriggerScan =
+      selectedSourceId === 'all'
+        ? sources.some((s) => s.enabled && s.trigger_immich_scan)
+        : Boolean(activeSource?.trigger_immich_scan);
 
     const launch = () =>
       onStartJob({
         items: selectedItems,
-        profileId,
+        profileId: effectiveProfileId,
         dryRun: runDry,
         stripLiveOnly,
-        triggerExternalScan: triggerScan,
+        triggerExternalScan: shouldTriggerScan,
         sourceName: activeSource?.name || 'External Share',
       });
 
@@ -138,7 +150,7 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
             <FolderOpen className="w-5 h-5 text-cyan-400" /> External Library (SMB / Mounted Volume)
           </h1>
           <p className="text-xs text-slate-400">
-            Double-verified Live Photo pairing + ffprobe duration safety guard · Safe mirror trash (_ImmichSlim_Trash)
+            Double-verified Live Photo pairing + ffprobe safety · Using Profiles &amp; Age rules configured in Settings (Global Age: {globalAgeDays}d)
           </p>
         </div>
 
@@ -153,26 +165,11 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
               const linked = instances.find((inst) => inst.id === s.immich_instance_id);
               return (
                 <option key={s.id} value={s.id}>
-                  {linked ? `[${linked.name}] ` : ''}
+                  {linked ? `[${linked.name}] ` : '[Standalone] '}
                   {s.name} ({s.source_type === 'smb' ? `SMB: ${s.smb_host}` : s.volume_path})
                 </option>
               );
             })}
-          </select>
-
-          <select
-            value={profileId}
-            onChange={(e) => setProfileId(e.target.value)}
-            className="input-field w-auto py-1.5 text-xs"
-          >
-            {instances.length > 0 && (
-              <option value="__instance__">Profile: Auto (Instance / Global)</option>
-            )}
-            {profiles.map((p) => (
-              <option key={p.id} value={p.id}>
-                Profile: {p.name}
-              </option>
-            ))}
           </select>
 
           <button onClick={handleLoadTree} className="btn-secondary">
@@ -190,8 +187,8 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
         </div>
       </div>
 
-      {/* Filters & Age Controls */}
-      <div className="glass-card p-4 space-y-3">
+      {/* Media Type Filter */}
+      <div className="glass-card p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-xl border border-slate-800">
             {[
@@ -211,65 +208,9 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
               </button>
             ))}
           </div>
-
-          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={triggerScan}
-              onChange={(e) => setTriggerScan(e.target.checked)}
-              className="rounded accent-indigo-500"
-            />
-            Trigger Immich External Scan after batch
-          </label>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
-          <div className="flex items-center gap-2 flex-wrap text-xs">
-            <span className="text-slate-400">Global Age:</span>
-            {[180, 365, 730].map((d) => (
-              <button
-                key={d}
-                onClick={() => setGlobalAgeDays(d)}
-                className={`px-2.5 py-1 rounded-lg border ${
-                  globalAgeDays === d
-                    ? 'bg-indigo-500/20 border-indigo-500/40 text-indigo-300'
-                    : 'bg-slate-900 border-slate-700 text-slate-400'
-                }`}
-              >
-                {d === 180 ? '6 Months' : d === 365 ? '1 Year (Default)' : '2 Years'}
-              </button>
-            ))}
-            <input
-              type="number"
-              min={0}
-              value={globalAgeDays}
-              onChange={(e) => setGlobalAgeDays(Math.max(0, Number(e.target.value)))}
-              className="w-20 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200"
-            />
-          </div>
-
-          <div className="flex items-center gap-2 text-xs bg-amber-500/10 border border-amber-500/25 px-3 py-1.5 rounded-xl">
-            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-            <span className="text-amber-200 font-medium">Live Photo Age:</span>
-            <select
-              value={liveAgeMode}
-              onChange={(e) => setLiveAgeMode(e.target.value as any)}
-              className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-0.5 text-xs text-slate-200"
-            >
-              <option value="same_as_global">Same as Global ({globalAgeDays}d)</option>
-              <option value="immediate">Immediate (0 days)</option>
-              <option value="custom_days">Custom Days</option>
-            </select>
-            {liveAgeMode === 'custom_days' && (
-              <input
-                type="number"
-                min={0}
-                value={liveCustomDays}
-                onChange={(e) => setLiveCustomDays(Math.max(0, Number(e.target.value)))}
-                className="w-16 bg-slate-900 border border-slate-700 rounded-lg px-2 py-0.5 text-xs text-slate-200"
-              />
-            )}
-          </div>
+          <span className="text-[11px] text-slate-400">
+            Profiles, Exclusions, Load Guard &amp; Post-Batch Scan are managed in Settings.
+          </span>
         </div>
       </div>
 
@@ -476,7 +417,7 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
                     )}
                     {onVisualCompare && (
                       <button
-                        onClick={() => onVisualCompare(c, profileId)}
+                        onClick={() => onVisualCompare(c, effectiveProfileId)}
                         className="ml-2 text-[11px] text-indigo-300 hover:underline"
                       >
                         Visual Test

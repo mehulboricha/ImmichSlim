@@ -146,7 +146,8 @@ ImmichSlim/
 - Optional Immich Server Job-Queue Guard (`check_immich_jobs` polling `GET /api/jobs`) integrated per-instance into `LoadGuard`; automatically resolves the Admin user (`user_type == "admin"` / `isAdmin=true` via `GET /api/users/me`) configured inside that same `ImmichInstanceConfig`.
 
 ### Mode 2: External Library (`backend/external_source.py`)
-- Supports both `SmbBackend` (`smbprotocol`) and `VolumeBackend` (`/Volumes/...`).
+- Supports both `SmbBackend` (`smbprotocol`) and `VolumeBackend` (`/Volumes/...`), either **linked to an `ImmichInstanceConfig`** (`immich_instance_id`, inheriting its Profile, Load Guard, and Admin scan credentials) OR configured **Standalone** with independent `active_profile_id` / `profile_override` and per-share `LoadGuardConfig`.
+- Internal & External Library pages read all age rules, profiles, exclusions, and scan toggles directly from Settings (no accidental per-page profile/age overrides).
 - Folder exclusions (e.g., `immich_data`, `@eaDir`, `.Trash`, `_ImmichSlim_Trash`, `#recycle`).
 - Mandatory Double-Safety Check for External Live Photos:
   1. Same-folder case-insensitive base filename pairing with `.heic/.heif/.jpg/.jpeg`.
@@ -159,8 +160,8 @@ ImmichSlim/
 
 ## 6. Smart Server Load Guard (`backend/load_guard.py`)
 
-- Configured **per Immich Instance** inside Settings → Immich Instances (plus a standalone fallback Load Guard for unlinked External Sources): HTTP endpoint (`http://YOUR_SERVER_IP:9095/load`) or SSH (`asyncssh`, `/proc/loadavg`), plus optional `/api/jobs` queue cap auto-resolved from that Instance's `Admin` user.
-- Threshold default `8.00`, poll interval `10s`, toggleable enable/disable per instance.
+- Configured **per Immich Instance** and **per standalone External Source** (HTTP endpoint `http://YOUR_SERVER_IP:9095/load` accepting `/proc/loadavg`, single float, or JSON, or SSH `/proc/loadavg`, plus optional `/api/jobs` queue cap auto-resolved from that Instance's `Admin` user), with in-app HTTP setup guide and inline probe feedback beside the Test button.
+- Threshold default `8.00`, poll interval `10s`, toggleable enable/disable per instance/share.
 - Green `< 5.0`, Amber `5.0–7.99`, Red `>= 8.00 — Auto-Paused`.
 - Pauses workers (`Paused — Waiting for Server Load`) without failing jobs, resuming strictly when 1m load `< max_load_threshold`.
 

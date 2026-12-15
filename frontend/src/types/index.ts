@@ -119,6 +119,9 @@ export interface ExternalSourceConfig {
   trigger_immich_scan: boolean;
   immich_admin_url: string;
   immich_admin_api_key: string;
+  active_profile_id?: string;
+  profile_override?: ConversionProfile | null;
+  load_guard?: LoadGuardConfig;
   enabled: boolean;
 }
 

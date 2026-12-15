@@ -47,13 +47,18 @@ interface SettingsTabProps {
   onSubTabChange?: (subTab: SubTab) => void;
 }
 
+interface LoadTestResult {
+  ok: boolean;
+  text: string;
+}
+
 interface LoadGuardEditorProps {
   title: string;
   lg: LoadGuardConfig;
   adminUser?: ImmichUserConfig;
   showImmichJobsOption?: boolean;
   onChange: (next: LoadGuardConfig) => void;
-  onTest: () => Promise<void>;
+  onTest: () => Promise<LoadTestResult>;
 }
 
 const DEFAULT_LOAD_GUARD = (): LoadGuardConfig => ({
@@ -71,6 +76,9 @@ const DEFAULT_LOAD_GUARD = (): LoadGuardConfig => ({
   max_immich_queued_jobs: 50,
 });
 
+const PI_LOAD_CMD =
+  'python3 -c \'import http.server,pathlib; H=type("H",(http.server.BaseHTTPRequestHandler,),{"do_GET":lambda s:(s.send_response(200),s.end_headers(),s.wfile.write(pathlib.Path("/proc/loadavg").read_bytes()))}); http.server.ThreadingHTTPServer(("0.0.0.0",9095),H).serve_forever()\'';
+
 const LoadGuardEditor: React.FC<LoadGuardEditorProps> = ({
   title,
   lg,
@@ -78,299 +86,629 @@ const LoadGuardEditor: React.FC<LoadGuardEditorProps> = ({
   showImmichJobsOption = true,
   onChange,
   onTest,
-}) => (
-  <div className="rounded-xl bg-slate-900/60 border border-slate-800 p-4 space-y-3 text-xs">
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="flex items-center gap-2">
-        <Activity className="w-4 h-4 text-emerald-400" />
-        <h4 className="font-semibold text-slate-200">{title}</h4>
-      </div>
-      <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
-        <input
-          type="checkbox"
-          checked={lg.enabled}
-          onChange={(e) => onChange({ ...lg, enabled: e.target.checked })}
-        />
-        Enable Load Guard
-      </label>
-    </div>
+}) => {
+  const [testing, setTesting] = useState(false);
+  const [probeResult, setProbeResult] = useState<LoadTestResult | null>(null);
 
-    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-      <div>
-        <label className="text-slate-400 block mb-1">Polling Method</label>
-        <select
-          value={lg.method}
-          onChange={(e) => onChange({ ...lg, method: e.target.value as 'http' | 'ssh' })}
-          className="input-field"
-        >
-          <option value="http">HTTP Endpoint (/load)</option>
-          <option value="ssh">SSH (/proc/loadavg)</option>
-        </select>
-      </div>
-      <div>
-        <label className="text-slate-400 block mb-1">Max 1m Load Threshold</label>
-        <input
-          type="number"
-          step="0.5"
-          value={lg.max_load_threshold}
-          onChange={(e) => onChange({ ...lg, max_load_threshold: Number(e.target.value) })}
-          className="input-field"
-        />
-      </div>
-      <div>
-        <label className="text-slate-400 block mb-1">Poll Interval (Seconds)</label>
-        <input
-          type="number"
-          min={2}
-          value={lg.poll_interval_sec}
-          onChange={(e) => onChange({ ...lg, poll_interval_sec: Number(e.target.value) })}
-          className="input-field"
-        />
-      </div>
-    </div>
+  const handleRunTest = async () => {
+    setTesting(true);
+    try {
+      const res = await onTest();
+      setProbeResult(res);
+    } catch (e: any) {
+      setProbeResult({ ok: false, text: e.message || 'Load probe failed' });
+    } finally {
+      setTesting(false);
+    }
+  };
 
-    {lg.method === 'http' ? (
-      <div>
-        <label className="text-slate-400 block mb-1">HTTP Endpoint URL</label>
-        <input
-          type="text"
-          value={lg.http_url}
-          onChange={(e) => onChange({ ...lg, http_url: e.target.value })}
-          placeholder="http://YOUR_SERVER_IP:9095/load"
-          className="input-field"
-        />
-      </div>
-    ) : (
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-        <input
-          type="text"
-          placeholder="SSH Host / IP"
-          value={lg.ssh_host}
-          onChange={(e) => onChange({ ...lg, ssh_host: e.target.value })}
-          className="input-field"
-        />
-        <input
-          type="text"
-          placeholder="SSH User"
-          value={lg.ssh_user}
-          onChange={(e) => onChange({ ...lg, ssh_user: e.target.value })}
-          className="input-field"
-        />
-        <input
-          type="text"
-          placeholder="SSH Key Path (~/.ssh/id_ed25519)"
-          value={lg.ssh_key_path}
-          onChange={(e) => onChange({ ...lg, ssh_key_path: e.target.value })}
-          className="input-field"
-        />
-        <input
-          type="password"
-          placeholder="SSH Password (optional)"
-          value={lg.ssh_password}
-          onChange={(e) => onChange({ ...lg, ssh_password: e.target.value })}
-          className="input-field"
-        />
-      </div>
-    )}
-
-    {showImmichJobsOption && (
-      <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-800/80">
+  return (
+    <div className="rounded-xl bg-slate-900/60 border border-slate-800 p-4 space-y-3 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Activity className="w-4 h-4 text-emerald-400" />
+          <h4 className="font-semibold text-slate-200">{title}</h4>
+        </div>
         <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
           <input
             type="checkbox"
-            checked={lg.check_immich_jobs}
-            onChange={(e) => onChange({ ...lg, check_immich_jobs: e.target.checked })}
+            checked={lg.enabled}
+            onChange={(e) => onChange({ ...lg, enabled: e.target.checked })}
           />
-          Also monitor Immich Server Job Queue (<code>/api/jobs</code>)
+          Enable Load Guard
         </label>
-        {lg.check_immich_jobs && (
-          <>
-            <span className="text-slate-400">Max queued jobs:</span>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div>
+          <label className="text-slate-400 block mb-1">Polling Method</label>
+          <select
+            value={lg.method}
+            onChange={(e) => onChange({ ...lg, method: e.target.value as 'http' | 'ssh' })}
+            className="input-field"
+          >
+            <option value="http">HTTP Endpoint (/load)</option>
+            <option value="ssh">SSH (/proc/loadavg)</option>
+          </select>
+        </div>
+        <div>
+          <label className="text-slate-400 block mb-1">Max 1m Load Threshold</label>
+          <input
+            type="number"
+            step="0.5"
+            value={lg.max_load_threshold}
+            onChange={(e) => onChange({ ...lg, max_load_threshold: Number(e.target.value) })}
+            className="input-field"
+          />
+        </div>
+        <div>
+          <label className="text-slate-400 block mb-1">Poll Interval (Seconds)</label>
+          <input
+            type="number"
+            min={2}
+            value={lg.poll_interval_sec}
+            onChange={(e) => onChange({ ...lg, poll_interval_sec: Number(e.target.value) })}
+            className="input-field"
+          />
+        </div>
+      </div>
+
+      {lg.method === 'http' ? (
+        <div className="space-y-2">
+          <div>
+            <label className="text-slate-400 block mb-1">HTTP Endpoint URL</label>
             <input
-              type="number"
-              min={1}
-              value={lg.max_immich_queued_jobs}
-              onChange={(e) => onChange({ ...lg, max_immich_queued_jobs: Number(e.target.value) })}
-              className="input-field w-24"
+              type="text"
+              value={lg.http_url}
+              onChange={(e) => onChange({ ...lg, http_url: e.target.value })}
+              placeholder="http://YOUR_SERVER_IP:9095/load"
+              className="input-field"
             />
-            <span
-              className={`px-2.5 py-1 rounded-lg text-[11px] ${
-                adminUser
-                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-              }`}
-            >
-              {adminUser
-                ? `Using Instance Admin User: ${adminUser.name}`
-                : 'Add an enabled Admin user above to poll /api/jobs'}
-            </span>
-          </>
+          </div>
+          <details className="rounded-xl bg-slate-950/60 border border-slate-800/90 p-3 text-[11px] text-slate-300 space-y-2">
+            <summary className="cursor-pointer font-semibold text-indigo-300">
+              HTTP Load Endpoint Setup &amp; Accepted Response Guide
+            </summary>
+            <div className="pt-2 space-y-2 text-slate-400">
+              <p>
+                ImmichSlim polls this URL with <code className="text-slate-200">GET</code> every{' '}
+                <strong className="text-slate-200">{lg.poll_interval_sec}s</strong> and accepts any HTTP 200 body in one of these formats:
+              </p>
+              <ul className="list-disc pl-4 space-y-1 text-slate-300">
+                <li>
+                  <strong>Raw Linux <code>/proc/loadavg</code></strong> (Recommended):{' '}
+                  <code className="text-emerald-300">0.46 0.49 0.46 1/639 3007994</code>
+                </li>
+                <li>
+                  <strong>Single float string:</strong> <code className="text-emerald-300">0.46</code>
+                </li>
+                <li>
+                  <strong>JSON object:</strong>{' '}
+                  <code className="text-emerald-300">{'{"load_1m": 0.46, "load_5m": 0.49, "load_15m": 0.46}'}</code>{' '}
+                  (also reads keys <code>load1m</code>, <code>load</code>, <code>1m</code>, or <code>value</code>)
+                </li>
+              </ul>
+              <p>
+                <strong>How throttling works:</strong> Top bar shows Green (&lt; 5.0), Amber (5.0–Threshold), or Red (&ge;{' '}
+                {lg.max_load_threshold}). When 1m load reaches <strong>{lg.max_load_threshold}</strong>, workers pause gracefully
+                without failing jobs and auto-resume once load drops below threshold.
+              </p>
+              <div>
+                <p className="text-slate-300 font-medium mb-1">
+                  Quick Raspberry Pi / Linux host setup (serves <code>/proc/loadavg</code> on port 9095):
+                </p>
+                <pre className="p-2 rounded-lg bg-slate-900 border border-slate-800 text-[10px] text-cyan-300 overflow-x-auto select-all">
+                  {PI_LOAD_CMD}
+                </pre>
+              </div>
+            </div>
+          </details>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+          <input
+            type="text"
+            placeholder="SSH Host / IP"
+            value={lg.ssh_host}
+            onChange={(e) => onChange({ ...lg, ssh_host: e.target.value })}
+            className="input-field"
+          />
+          <input
+            type="text"
+            placeholder="SSH User"
+            value={lg.ssh_user}
+            onChange={(e) => onChange({ ...lg, ssh_user: e.target.value })}
+            className="input-field"
+          />
+          <input
+            type="text"
+            placeholder="SSH Key Path (~/.ssh/id_ed25519)"
+            value={lg.ssh_key_path}
+            onChange={(e) => onChange({ ...lg, ssh_key_path: e.target.value })}
+            className="input-field"
+          />
+          <input
+            type="password"
+            placeholder="SSH Password (optional)"
+            value={lg.ssh_password}
+            onChange={(e) => onChange({ ...lg, ssh_password: e.target.value })}
+            className="input-field"
+          />
+        </div>
+      )}
+
+      {showImmichJobsOption && (
+        <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-800/80">
+          <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={lg.check_immich_jobs}
+              onChange={(e) => onChange({ ...lg, check_immich_jobs: e.target.checked })}
+            />
+            Also monitor Immich Server Job Queue (<code>/api/jobs</code>)
+          </label>
+          {lg.check_immich_jobs && (
+            <>
+              <span className="text-slate-400">Max queued jobs:</span>
+              <input
+                type="number"
+                min={1}
+                value={lg.max_immich_queued_jobs}
+                onChange={(e) => onChange({ ...lg, max_immich_queued_jobs: Number(e.target.value) })}
+                className="input-field w-24"
+              />
+              <span
+                className={`px-2.5 py-1 rounded-lg text-[11px] ${
+                  adminUser
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                }`}
+              >
+                {adminUser
+                  ? `Using Instance Admin User: ${adminUser.name}`
+                  : 'Add an enabled Admin user above to poll /api/jobs'}
+              </span>
+            </>
+          )}
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-3 pt-1">
+        <button type="button" onClick={handleRunTest} disabled={testing} className="btn-secondary">
+          {testing ? 'Testing...' : 'Test Load Guard Probe'}
+        </button>
+        {probeResult && (
+          <span
+            className={`px-3 py-1.5 rounded-xl border text-xs ${
+              probeResult.ok
+                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-200'
+                : 'bg-rose-500/15 border-rose-500/30 text-rose-200'
+            }`}
+          >
+            {probeResult.text}
+          </span>
         )}
       </div>
-    )}
-
-    <div>
-      <button onClick={onTest} className="btn-secondary">
-        Test Load Guard Probe
-      </button>
     </div>
-  </div>
-);
+  );
+};
+
+interface ScopedProfileSelectorProps {
+  scopeId: string;
+  scopeLabel: string;
+  activeProfileId: string;
+  profileOverride?: ConversionProfile | null;
+  profiles: ConversionProfile[];
+  onChange: (nextProfileId: string, nextOverride: ConversionProfile | null) => void;
+  onRequireLiveConfirm: (cb: () => void) => void;
+}
+
+const ScopedProfileSelector: React.FC<ScopedProfileSelectorProps> = ({
+  scopeId,
+  scopeLabel,
+  activeProfileId,
+  profileOverride,
+  profiles,
+  onChange,
+  onRequireLiveConfirm,
+}) => {
+  const selectedBaseProf = profiles.find((p) => p.id === (activeProfileId || 'immichslim_default')) || profiles[0];
+  if (!selectedBaseProf) return null;
+
+  return (
+    <div className="space-y-4 text-xs">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <label className="text-slate-400 block mb-1">
+            Conversion Profile for <strong>{scopeLabel}</strong>
+          </label>
+          <select
+            value={activeProfileId || 'immichslim_default'}
+            onChange={(e) => {
+              const pid = e.target.value;
+              const nextBase = profiles.find((p) => p.id === pid);
+              const nextOv =
+                profileOverride && nextBase
+                  ? {
+                      ...structuredClone(nextBase),
+                      id: `${scopeId}_custom`,
+                      name: `${scopeLabel} Custom`,
+                      builtin: false,
+                    }
+                  : null;
+              onChange(pid, nextOv);
+            }}
+            className="input-field w-auto"
+          >
+            {profiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} {p.builtin ? '(Built-in)' : '(Custom)'}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <label className="flex items-center gap-2 text-slate-200 cursor-pointer pb-2">
+          <input
+            type="checkbox"
+            checked={Boolean(profileOverride)}
+            onChange={(e) => {
+              if (e.target.checked) {
+                onChange(activeProfileId || selectedBaseProf.id, {
+                  ...structuredClone(selectedBaseProf),
+                  id: `${scopeId}_custom`,
+                  name: `${scopeLabel} Custom`,
+                  builtin: false,
+                  description: `Custom conversion rules for ${scopeLabel}`,
+                });
+              } else {
+                onChange(activeProfileId || selectedBaseProf.id, null);
+              }
+            }}
+          />
+          Customize Photo / Video / Live Photo settings exclusively for {scopeLabel}
+        </label>
+      </div>
+
+      {!profileOverride ? (
+        <div className="rounded-xl bg-slate-900/50 border border-slate-800 p-4 flex flex-wrap gap-3 text-xs">
+          <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
+            Photos:{' '}
+            {selectedBaseProf.photo.enabled
+              ? `${selectedBaseProf.photo.target_format.toUpperCase()} Q${selectedBaseProf.photo.quality}`
+              : 'Disabled'}
+          </span>
+          <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
+            Videos:{' '}
+            {selectedBaseProf.video.enabled
+              ? `${selectedBaseProf.video.max_resolution} ${selectedBaseProf.video.target_codec.toUpperCase()} (${selectedBaseProf.video.encoder_engine})`
+              : 'Disabled'}
+          </span>
+          <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
+            HDR: {selectedBaseProf.video.hdr_mode === 'preserve_10bit' ? 'Preserve 10-bit' : 'Tone-map SDR'}
+          </span>
+          <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
+            Live Photos: {selectedBaseProf.live_photo.policy} ({selectedBaseProf.live_photo.age_mode})
+          </span>
+        </div>
+      ) : (
+        <div className="rounded-xl bg-slate-900/50 border border-indigo-500/30 p-4">
+          <ProfileOptionsEditor
+            profile={profileOverride}
+            onChange={(nextProf) => onChange(activeProfileId || selectedBaseProf.id, nextProf)}
+            onRequireLiveConfirm={onRequireLiveConfirm}
+            defaultAdvancedOpen={true}
+          />
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface ExternalSourceCardProps {
   source: ExternalSourceConfig;
   instances: ImmichInstanceConfig[];
+  profiles: ConversionProfile[];
   hideInstanceSelector?: boolean;
   onChange: (next: ExternalSourceConfig) => void;
-  onTest: () => Promise<void>;
+  onRequireLiveConfirm: (cb: () => void) => void;
   onDelete: () => void;
 }
 
 const ExternalSourceCard: React.FC<ExternalSourceCardProps> = ({
   source: s,
   instances,
+  profiles,
   hideInstanceSelector = false,
   onChange,
-  onTest,
+  onRequireLiveConfirm,
   onDelete,
-}) => (
-  <div className="rounded-xl bg-slate-900/50 border border-slate-800 p-4 space-y-3 text-xs">
-    <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-      <div>
-        <label className="text-slate-400 block mb-1">Source Name</label>
-        <input
-          type="text"
-          value={s.name}
-          onChange={(e) => onChange({ ...s, name: e.target.value })}
-          className="input-field"
-        />
-      </div>
-      <div>
-        <label className="text-slate-400 block mb-1">Connection Type</label>
-        <select
-          value={s.source_type}
-          onChange={(e) => onChange({ ...s, source_type: e.target.value as 'volume' | 'smb' })}
-          className="input-field"
-        >
-          <option value="volume">Mounted Volume (/Volumes/...)</option>
-          <option value="smb">Direct Samba (SMB)</option>
-        </select>
-      </div>
-      <div>
-        <label className="text-slate-400 block mb-1">Original Handling</label>
-        <select
-          value={s.trash_mode}
-          onChange={(e) =>
-            onChange({ ...s, trash_mode: e.target.value as 'mirror_trash' | 'direct_delete' })
-          }
-          className="input-field"
-        >
-          <option value="mirror_trash">Move to _ImmichSlim_Trash (Safe Default)</option>
-          <option value="direct_delete">Direct Delete After Verification</option>
-        </select>
-      </div>
-      <div className="flex items-end justify-between gap-2">
-        <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer pb-2">
+}) => {
+  const [cardTab, setCardTab] = useState<'connection' | 'profiles' | 'load_guard'>('connection');
+  const [sourceTest, setSourceTest] = useState<LoadTestResult | null>(null);
+  const [testingSrc, setTestingSrc] = useState(false);
+
+  const isStandalone = !s.immich_instance_id;
+  const linkedInst = instances.find((i) => i.id === s.immich_instance_id);
+  const effectiveLg = s.load_guard || DEFAULT_LOAD_GUARD();
+
+  const runSourceTest = async () => {
+    setTestingSrc(true);
+    try {
+      const res = await api.testExternalSource(s);
+      setSourceTest({ ok: true, text: `OK (${res.top_entries} top-level entries)` });
+    } catch (e: any) {
+      setSourceTest({ ok: false, text: `Failed: ${e.message}` });
+    } finally {
+      setTestingSrc(false);
+    }
+  };
+
+  return (
+    <div className="rounded-xl bg-slate-900/50 border border-slate-800 p-4 space-y-3 text-xs">
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+        <div>
+          <label className="text-slate-400 block mb-1">Source Name</label>
           <input
-            type="checkbox"
-            checked={s.enabled}
-            onChange={(e) => onChange({ ...s, enabled: e.target.checked })}
+            type="text"
+            value={s.name}
+            onChange={(e) => onChange({ ...s, name: e.target.value })}
+            className="input-field"
           />
-          On
-        </label>
-        <div className="flex items-center gap-2">
-          <button onClick={onTest} className="btn-secondary">
-            Test &amp; Browse
-          </button>
-          <button onClick={onDelete} className="p-2 rounded-xl bg-rose-500/10 text-rose-300 hover:bg-rose-500/20">
-            <Trash2 className="w-4 h-4" />
-          </button>
+        </div>
+        <div>
+          <label className="text-slate-400 block mb-1">Connection Type</label>
+          <select
+            value={s.source_type}
+            onChange={(e) => onChange({ ...s, source_type: e.target.value as 'volume' | 'smb' })}
+            className="input-field"
+          >
+            <option value="volume">Mounted Volume (/Volumes/...)</option>
+            <option value="smb">Direct Samba (SMB)</option>
+          </select>
+        </div>
+        <div>
+          <label className="text-slate-400 block mb-1">Original Handling</label>
+          <select
+            value={s.trash_mode}
+            onChange={(e) =>
+              onChange({ ...s, trash_mode: e.target.value as 'mirror_trash' | 'direct_delete' })
+            }
+            className="input-field"
+          >
+            <option value="mirror_trash">Move to _ImmichSlim_Trash (Safe Default)</option>
+            <option value="direct_delete">Direct Delete After Verification</option>
+          </select>
+        </div>
+        <div className="flex items-end justify-between gap-2">
+          <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer pb-2">
+            <input
+              type="checkbox"
+              checked={s.enabled}
+              onChange={(e) => onChange({ ...s, enabled: e.target.checked })}
+            />
+            On
+          </label>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={runSourceTest} disabled={testingSrc} className="btn-secondary">
+              {testingSrc ? 'Testing...' : 'Test & Browse'}
+            </button>
+            <button
+              type="button"
+              onClick={onDelete}
+              className="p-2 rounded-xl bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       </div>
-    </div>
 
-    {s.source_type === 'volume' ? (
-      <input
-        type="text"
-        placeholder="/Volumes/Photos"
-        value={s.volume_path}
-        onChange={(e) => onChange({ ...s, volume_path: e.target.value })}
-        className="input-field"
-      />
-    ) : (
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
-        <input
-          placeholder="SMB Host"
-          value={s.smb_host}
-          onChange={(e) => onChange({ ...s, smb_host: e.target.value })}
-          className="input-field"
-        />
-        <input
-          placeholder="Share Name"
-          value={s.smb_share}
-          onChange={(e) => onChange({ ...s, smb_share: e.target.value })}
-          className="input-field"
-        />
-        <input
-          placeholder="Base Subpath"
-          value={s.smb_base_path}
-          onChange={(e) => onChange({ ...s, smb_base_path: e.target.value })}
-          className="input-field"
-        />
-        <input
-          placeholder="Username"
-          value={s.smb_username}
-          onChange={(e) => onChange({ ...s, smb_username: e.target.value })}
-          className="input-field"
-        />
-        <input
-          type="password"
-          placeholder="Password"
-          value={s.smb_password}
-          onChange={(e) => onChange({ ...s, smb_password: e.target.value })}
-          className="input-field"
-        />
-      </div>
-    )}
-
-    <div className={`grid grid-cols-1 ${hideInstanceSelector ? 'md:grid-cols-2' : 'md:grid-cols-3'} gap-2`}>
-      <input
-        placeholder="Excluded folders (comma-separated)"
-        value={s.exclusions.join(', ')}
-        onChange={(e) =>
-          onChange({
-            ...s,
-            exclusions: e.target.value
-              .split(',')
-              .map((x) => x.trim())
-              .filter(Boolean),
-          })
-        }
-        className="input-field"
-      />
-      {!hideInstanceSelector && (
-        <select
-          value={s.immich_instance_id || ''}
-          onChange={(e) => onChange({ ...s, immich_instance_id: e.target.value })}
-          className="input-field"
-        >
-          <option value="">Linked Immich Instance (Optional — for Scan, Profile &amp; Load Guard)</option>
-          {instances.map((inst) => (
-            <option key={inst.id} value={inst.id}>
-              Instance: {inst.name}
-            </option>
-          ))}
-        </select>
+      {sourceTest && (
+        <div>
+          <span
+            className={`inline-block px-2.5 py-1 rounded-lg border text-[11px] ${
+              sourceTest.ok
+                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-200'
+                : 'bg-rose-500/15 border-rose-500/30 text-rose-200'
+            }`}
+          >
+            {sourceTest.text}
+          </span>
+        </div>
       )}
-      <input
-        placeholder="Immich External Library UUID (optional post-batch scan)"
-        value={s.immich_library_id}
-        onChange={(e) => onChange({ ...s, immich_library_id: e.target.value })}
-        className="input-field"
-      />
+
+      {/* Standalone Inner Tabs when NOT linked to an Immich Instance */}
+      {!hideInstanceSelector && isStandalone && (
+        <div className="flex flex-wrap gap-1.5 border-y border-slate-800/80 py-2">
+          {[
+            { id: 'connection', label: 'Connection & Paths', icon: HardDrive },
+            { id: 'profiles', label: 'Profiles & Conversion', icon: Sliders },
+            { id: 'load_guard', label: 'Server Load Guard', icon: Activity },
+          ].map((t) => {
+            const Icon = t.icon;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setCardTab(t.id as any)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-medium inline-flex items-center gap-1.5 transition ${
+                  cardTab === t.id
+                    ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/40'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                }`}
+              >
+                <Icon className="w-3 h-3" />
+                {t.label}
+              </button>
+            );
+          })}
+          <span className="ml-auto text-[11px] px-2 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/25">
+            Standalone (No Immich Instance)
+          </span>
+        </div>
+      )}
+
+      {(!isStandalone || cardTab === 'connection' || hideInstanceSelector) && (
+        <div className="space-y-3">
+          {s.source_type === 'volume' ? (
+            <input
+              type="text"
+              placeholder="/Volumes/Photos"
+              value={s.volume_path}
+              onChange={(e) => onChange({ ...s, volume_path: e.target.value })}
+              className="input-field"
+            />
+          ) : (
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+              <input
+                placeholder="SMB Host"
+                value={s.smb_host}
+                onChange={(e) => onChange({ ...s, smb_host: e.target.value })}
+                className="input-field"
+              />
+              <input
+                placeholder="Share Name"
+                value={s.smb_share}
+                onChange={(e) => onChange({ ...s, smb_share: e.target.value })}
+                className="input-field"
+              />
+              <input
+                placeholder="Base Subpath"
+                value={s.smb_base_path}
+                onChange={(e) => onChange({ ...s, smb_base_path: e.target.value })}
+                className="input-field"
+              />
+              <input
+                placeholder="Username"
+                value={s.smb_username}
+                onChange={(e) => onChange({ ...s, smb_username: e.target.value })}
+                className="input-field"
+              />
+              <input
+                type="password"
+                placeholder="Password"
+                value={s.smb_password}
+                onChange={(e) => onChange({ ...s, smb_password: e.target.value })}
+                className="input-field"
+              />
+            </div>
+          )}
+
+          <div className={`grid grid-cols-1 ${hideInstanceSelector ? 'md:grid-cols-2' : 'md:grid-cols-3'} gap-2`}>
+            <input
+              placeholder="Excluded folders (comma-separated)"
+              value={s.exclusions.join(', ')}
+              onChange={(e) =>
+                onChange({
+                  ...s,
+                  exclusions: e.target.value
+                    .split(',')
+                    .map((x) => x.trim())
+                    .filter(Boolean),
+                })
+              }
+              className="input-field"
+            />
+            {!hideInstanceSelector && (
+              <select
+                value={s.immich_instance_id || ''}
+                onChange={(e) => {
+                  setCardTab('connection');
+                  onChange({ ...s, immich_instance_id: e.target.value });
+                }}
+                className="input-field"
+              >
+                <option value="">Standalone (No Immich Instance — Own Profile &amp; Load Guard)</option>
+                {instances.map((inst) => (
+                  <option key={inst.id} value={inst.id}>
+                    Linked Instance: {inst.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            <input
+              placeholder="Immich External Library UUID (optional post-batch scan)"
+              value={s.immich_library_id}
+              onChange={(e) => onChange({ ...s, immich_library_id: e.target.value })}
+              className="input-field"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={s.trigger_immich_scan}
+                onChange={(e) => onChange({ ...s, trigger_immich_scan: e.target.checked })}
+              />
+              Trigger Immich External Library Scan automatically after batch completes
+            </label>
+            {linkedInst && (
+              <span className="text-[11px] px-2.5 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                Inherits Profile, Load Guard &amp; Scan credentials from {linkedInst.name}
+              </span>
+            )}
+          </div>
+
+          {!hideInstanceSelector && isStandalone && s.trigger_immich_scan && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-slate-800/80">
+              <input
+                type="text"
+                placeholder="Standalone Immich Server URL (for post-batch library scan)"
+                value={s.immich_admin_url}
+                onChange={(e) => onChange({ ...s, immich_admin_url: e.target.value })}
+                className="input-field"
+              />
+              <input
+                type="password"
+                placeholder="Standalone Immich Admin API Key (for library.update)"
+                value={s.immich_admin_api_key}
+                onChange={(e) => onChange({ ...s, immich_admin_api_key: e.target.value })}
+                className="input-field"
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {!hideInstanceSelector && isStandalone && cardTab === 'profiles' && (
+        <ScopedProfileSelector
+          scopeId={s.id}
+          scopeLabel={s.name || 'External Share'}
+          activeProfileId={s.active_profile_id || 'immichslim_default'}
+          profileOverride={s.profile_override}
+          profiles={profiles}
+          onChange={(pid, ov) => onChange({ ...s, active_profile_id: pid, profile_override: ov })}
+          onRequireLiveConfirm={onRequireLiveConfirm}
+        />
+      )}
+
+      {!hideInstanceSelector && isStandalone && cardTab === 'load_guard' && (
+        <LoadGuardEditor
+          title={`Server Load Guard — ${s.name || 'External Share'}`}
+          lg={effectiveLg}
+          showImmichJobsOption={Boolean(s.immich_admin_url && s.immich_admin_api_key)}
+          onChange={(nextLg) => onChange({ ...s, load_guard: nextLg })}
+          onTest={async () => {
+            const res = await api.testLoadGuard({
+              external_source_id: s.id,
+              external_source: { ...s, load_guard: effectiveLg },
+            });
+            if (res.error) {
+              return { ok: false, text: `Load probe error: ${res.error}` };
+            }
+            const q = res.immich_queue_status ? ` | Immich Jobs: ${res.immich_queue_status}` : '';
+            return {
+              ok: true,
+              text: `OK -> 1m: ${res.load_1m} | 5m: ${res.load_5m ?? '—'} | Status: ${res.status}${q}`,
+            };
+          }}
+        />
+      )}
     </div>
-  </div>
-);
+  );
+};
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   config,
@@ -408,6 +746,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
   // Test feedback states
   const [testResult, setTestResult] = useState<string>('');
+  const [userTests, setUserTests] = useState<Record<string, LoadTestResult>>({});
   const [scheduleOut, setScheduleOut] = useState<{ launchd_plist: string; cron_line: string; install_hint: string } | null>(null);
   const [schedHour, setSchedHour] = useState(2);
   const [schedMin, setSchedMin] = useState(30);
@@ -484,6 +823,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     trigger_immich_scan: false,
     immich_admin_url: '',
     immich_admin_api_key: '',
+    active_profile_id: draft.app.active_profile_id || 'immichslim_default',
+    profile_override: null,
+    load_guard: DEFAULT_LOAD_GUARD(),
     enabled: true,
   });
 
@@ -982,204 +1324,209 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                             nextUsers[uIdx] = nextUser;
                             updateActiveInstance({ ...inst, users: nextUsers });
                           };
+                          const uTest = userTests[u.id];
                           return (
                             <div
                               key={u.id}
-                              className="rounded-xl bg-slate-900/50 border border-slate-800/90 p-3 grid grid-cols-1 md:grid-cols-12 gap-3 items-end text-xs"
+                              className="rounded-xl bg-slate-900/50 border border-slate-800/90 p-3 space-y-2 text-xs"
                             >
-                              <div className="md:col-span-3">
-                                <div className="flex items-center justify-between mb-1">
-                                  <label className="text-slate-400">Friendly Name</label>
-                                  {u.is_admin === true && (
-                                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-semibold">
-                                      Verified Admin
-                                    </span>
-                                  )}
-                                  {u.is_admin === false && (
-                                    <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 text-[10px]">
-                                      Verified Standard
-                                    </span>
-                                  )}
-                                </div>
-                                <input
-                                  type="text"
-                                  value={u.name}
-                                  onChange={(e) => updateUser({ ...u, name: e.target.value })}
-                                  className="input-field"
-                                />
-                              </div>
-
-                              <div className="md:col-span-2">
-                                <label className="text-slate-400 block mb-1">User Type</label>
-                                <select
-                                  value={u.user_type || 'standard'}
-                                  onChange={(e) =>
-                                    updateUser({ ...u, user_type: e.target.value as 'admin' | 'standard' })
-                                  }
-                                  className="input-field"
-                                >
-                                  <option value="standard">Standard User</option>
-                                  <option value="admin">Admin</option>
-                                </select>
-                              </div>
-
-                              <div className="md:col-span-4">
-                                <label className="text-slate-400 block mb-1">API Key</label>
-                                <input
-                                  type="password"
-                                  value={u.api_key}
-                                  onChange={(e) => updateUser({ ...u, api_key: e.target.value })}
-                                  placeholder="Personal Immich API key"
-                                  className="input-field"
-                                />
-                              </div>
-
-                              <div className="md:col-span-3 flex items-center justify-end gap-2">
-                                <label className="flex items-center gap-1 text-slate-300 cursor-pointer mr-1">
+                              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                                <div className="md:col-span-3">
+                                  <div className="flex items-center justify-between mb-1">
+                                    <label className="text-slate-400">Friendly Name</label>
+                                    {u.is_admin === true && (
+                                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-semibold">
+                                        Verified Admin
+                                      </span>
+                                    )}
+                                    {u.is_admin === false && (
+                                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 text-[10px]">
+                                        Verified Standard
+                                      </span>
+                                    )}
+                                  </div>
                                   <input
-                                    type="checkbox"
-                                    checked={u.enabled}
-                                    onChange={(e) => updateUser({ ...u, enabled: e.target.checked })}
+                                    type="text"
+                                    value={u.name}
+                                    onChange={(e) => updateUser({ ...u, name: e.target.value })}
+                                    className="input-field"
                                   />
-                                  On
-                                </label>
-                                <button
-                                  onClick={async () => {
-                                    try {
-                                      const res = await api.testImmichUser({
-                                        ...u,
-                                        server_url: inst.server_url,
-                                        instance_id: inst.id,
-                                        instance_name: inst.name,
-                                      });
-                                      const verifiedAdmin = Boolean(res.is_admin);
-                                      const verifiedType: 'admin' | 'standard' = verifiedAdmin ? 'admin' : 'standard';
-                                      updateUser({
-                                        ...u,
-                                        is_admin: verifiedAdmin,
-                                        user_type: verifiedType,
-                                      });
-                                      const mismatchNote = res.role_mismatch
-                                        ? ` (updated User Type to ${verifiedAdmin ? 'Admin' : 'Standard User'} to match Immich)`
-                                        : '';
-                                      setTestResult(
-                                        `[${inst.name}] Connected to ${res.email || res.name} (Immich ${res.server_version}) · Role: ${
-                                          verifiedAdmin ? 'Admin' : 'Standard User'
-                                        }${mismatchNote}`
-                                      );
-                                    } catch (e: any) {
-                                      setTestResult(`[${inst.name}] Connection failed for ${u.name}: ${e.message}`);
+                                </div>
+
+                                <div className="md:col-span-2">
+                                  <label className="text-slate-400 block mb-1">User Type</label>
+                                  <select
+                                    value={u.user_type || 'standard'}
+                                    onChange={(e) =>
+                                      updateUser({ ...u, user_type: e.target.value as 'admin' | 'standard' })
                                     }
-                                  }}
-                                  className="btn-secondary"
-                                >
-                                  Test
-                                </button>
-                                <button
-                                  onClick={() =>
-                                    updateActiveInstance({
-                                      ...inst,
-                                      users: inst.users.filter((_, i) => i !== uIdx),
-                                    })
-                                  }
-                                  className="p-2 rounded-xl bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
+                                    className="input-field"
+                                  >
+                                    <option value="standard">Standard User</option>
+                                    <option value="admin">Admin</option>
+                                  </select>
+                                </div>
+
+                                <div className="md:col-span-4">
+                                  <label className="text-slate-400 block mb-1">API Key</label>
+                                  <input
+                                    type="password"
+                                    value={u.api_key}
+                                    onChange={(e) => updateUser({ ...u, api_key: e.target.value })}
+                                    placeholder="Personal Immich API key"
+                                    className="input-field"
+                                  />
+                                </div>
+
+                                <div className="md:col-span-3 flex items-center justify-end gap-2">
+                                  <label className="flex items-center gap-1 text-slate-300 cursor-pointer mr-1">
+                                    <input
+                                      type="checkbox"
+                                      checked={u.enabled}
+                                      onChange={(e) => updateUser({ ...u, enabled: e.target.checked })}
+                                    />
+                                    On
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        const res = await api.testImmichUser({
+                                          ...u,
+                                          server_url: inst.server_url,
+                                          instance_id: inst.id,
+                                          instance_name: inst.name,
+                                        });
+                                        const verifiedAdmin = Boolean(res.is_admin);
+                                        const verifiedType: 'admin' | 'standard' = verifiedAdmin ? 'admin' : 'standard';
+                                        updateUser({
+                                          ...u,
+                                          is_admin: verifiedAdmin,
+                                          user_type: verifiedType,
+                                        });
+                                        const mismatchNote = res.role_mismatch
+                                          ? ` (updated User Type to ${verifiedAdmin ? 'Admin' : 'Standard User'} to match Immich)`
+                                          : '';
+                                        setUserTests((prev) => ({
+                                          ...prev,
+                                          [u.id]: {
+                                            ok: true,
+                                            text: `Connected to ${res.email || res.name} (Immich ${res.server_version}) · Role: ${
+                                              verifiedAdmin ? 'Admin' : 'Standard User'
+                                            }${mismatchNote}`,
+                                          },
+                                        }));
+                                      } catch (e: any) {
+                                        setUserTests((prev) => ({
+                                          ...prev,
+                                          [u.id]: { ok: false, text: `Connection failed: ${e.message}` },
+                                        }));
+                                      }
+                                    }}
+                                    className="btn-secondary"
+                                  >
+                                    Test
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateActiveInstance({
+                                        ...inst,
+                                        users: inst.users.filter((_, i) => i !== uIdx),
+                                      })
+                                    }
+                                    className="p-2 rounded-xl bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
                               </div>
+                              {uTest && (
+                                <div>
+                                  <span
+                                    className={`inline-block px-2.5 py-1 rounded-lg border text-[11px] ${
+                                      uTest.ok
+                                        ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-200'
+                                        : 'bg-rose-500/15 border-rose-500/30 text-rose-200'
+                                    }`}
+                                  >
+                                    {uTest.text}
+                                  </span>
+                                </div>
+                              )}
                             </div>
                           );
                         })}
+
+                        <details className="rounded-xl bg-slate-950/60 border border-slate-800/90 p-3 text-[11px] text-slate-300">
+                          <summary className="cursor-pointer font-semibold text-indigo-300">
+                            Required Immich API Key Permissions Guide (Standard &amp; Admin Scopes)
+                          </summary>
+                          <div className="pt-2.5 space-y-2 text-slate-400">
+                            <p>
+                              In Immich (<strong className="text-slate-200">Account Settings → API Keys</strong>), either select{' '}
+                              <code className="text-emerald-300">all</code> or grant these least-privilege scopes:
+                            </p>
+                            <div>
+                              <span className="text-slate-200 font-medium">All Users (Standard &amp; Admin — Internal Mode):</span>
+                              <div className="flex flex-wrap gap-1.5 mt-1">
+                                {[
+                                  'user.read',
+                                  'asset.read',
+                                  'asset.view',
+                                  'asset.download',
+                                  'asset.upload',
+                                  'asset.update',
+                                  'asset.delete',
+                                  'album.read',
+                                  'albumAsset.create',
+                                  'tag.asset',
+                                  'stack.read',
+                                  'stack.create',
+                                  'server.about',
+                                ].map((perm) => (
+                                  <code
+                                    key={perm}
+                                    className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-indigo-200"
+                                  >
+                                    {perm}
+                                  </code>
+                                ))}
+                              </div>
+                            </div>
+                            <div>
+                              <span className="text-slate-200 font-medium">
+                                Additional Scopes for Admin Key (Load Guard queue + External Library Scan):
+                              </span>
+                              <div className="flex flex-wrap gap-1.5 mt-1">
+                                {['job.read', 'library.read', 'library.update'].map((perm) => (
+                                  <code
+                                    key={perm}
+                                    className="px-2 py-0.5 rounded bg-slate-900 border border-emerald-500/40 text-emerald-300"
+                                  >
+                                    {perm}
+                                  </code>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        </details>
                       </div>
                     )}
 
                     {/* Inner Tab 2: Per-Instance Profiles & Conversion */}
                     {instInnerTab === 'profiles' && effectiveInstProf && (
-                      <div className="space-y-4 text-xs">
-                        <div className="flex flex-wrap items-end justify-between gap-4">
-                          <div>
-                            <label className="text-slate-400 block mb-1">
-                              Instance Conversion Profile (used for this instance&apos;s Internal &amp; linked External scans)
-                            </label>
-                            <select
-                              value={inst.active_profile_id || 'immichslim_default'}
-                              onChange={(e) => {
-                                const pid = e.target.value;
-                                const nextBase = profiles.find((p) => p.id === pid);
-                                updateActiveInstance({
-                                  ...inst,
-                                  active_profile_id: pid,
-                                  profile_override: inst.profile_override && nextBase
-                                    ? {
-                                        ...structuredClone(nextBase),
-                                        id: `${inst.id}_custom`,
-                                        name: `${inst.name} Custom`,
-                                        builtin: false,
-                                      }
-                                    : null,
-                                });
-                              }}
-                              className="input-field w-auto"
-                            >
-                              {profiles.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.name} {p.builtin ? '(Built-in)' : '(Custom)'}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-
-                          <label className="flex items-center gap-2 text-slate-200 cursor-pointer pb-2">
-                            <input
-                              type="checkbox"
-                              checked={Boolean(inst.profile_override)}
-                              onChange={(e) => {
-                                if (e.target.checked && selectedBaseProf) {
-                                  updateActiveInstance({
-                                    ...inst,
-                                    profile_override: {
-                                      ...structuredClone(selectedBaseProf),
-                                      id: `${inst.id}_custom`,
-                                      name: `${inst.name} Custom`,
-                                      builtin: false,
-                                      description: `Instance-specific conversion rules for ${inst.name}`,
-                                    },
-                                  });
-                                } else {
-                                  updateActiveInstance({ ...inst, profile_override: null });
-                                }
-                              }}
-                            />
-                            Customize Photo / Video / Live Photo settings exclusively for {inst.name}
-                          </label>
-                        </div>
-
-                        {!inst.profile_override ? (
-                          <div className="rounded-xl bg-slate-900/50 border border-slate-800 p-4 flex flex-wrap gap-3 text-xs">
-                            <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
-                              Photos: {selectedBaseProf.photo.enabled ? `${selectedBaseProf.photo.target_format.toUpperCase()} Q${selectedBaseProf.photo.quality}` : 'Disabled'}
-                            </span>
-                            <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
-                              Videos: {selectedBaseProf.video.enabled ? `${selectedBaseProf.video.max_resolution} ${selectedBaseProf.video.target_codec.toUpperCase()} (${selectedBaseProf.video.encoder_engine})` : 'Disabled'}
-                            </span>
-                            <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
-                              HDR: {selectedBaseProf.video.hdr_mode === 'preserve_10bit' ? 'Preserve 10-bit' : 'Tone-map SDR'}
-                            </span>
-                            <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200">
-                              Live Photos: {selectedBaseProf.live_photo.policy} ({selectedBaseProf.live_photo.age_mode})
-                            </span>
-                          </div>
-                        ) : (
-                          <div className="rounded-xl bg-slate-900/50 border border-indigo-500/30 p-4">
-                            <ProfileOptionsEditor
-                              profile={inst.profile_override}
-                              onChange={(nextProf) => updateActiveInstance({ ...inst, profile_override: nextProf })}
-                              onRequireLiveConfirm={onRequireLiveConfirm}
-                              defaultAdvancedOpen={true}
-                            />
-                          </div>
-                        )}
-                      </div>
+                      <ScopedProfileSelector
+                        scopeId={inst.id}
+                        scopeLabel={inst.name || 'this Instance'}
+                        activeProfileId={inst.active_profile_id || 'immichslim_default'}
+                        profileOverride={inst.profile_override}
+                        profiles={profiles}
+                        onChange={(pid, ov) =>
+                          updateActiveInstance({ ...inst, active_profile_id: pid, profile_override: ov })
+                        }
+                        onRequireLiveConfirm={onRequireLiveConfirm}
+                      />
                     )}
 
                     {/* Inner Tab 3: Instance Load Guard */}
@@ -1190,16 +1537,15 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                         adminUser={adminForJobs}
                         onChange={(nextLg) => updateActiveInstance({ ...inst, load_guard: nextLg })}
                         onTest={async () => {
-                          try {
-                            const res = await api.testLoadGuard({ instance_id: inst.id, instance: inst });
-                            const loadPart = res.error
-                              ? `[${inst.name}] Load probe error: ${res.error}`
-                              : `[${inst.name}] Load Probe OK -> 1m: ${res.load_1m} | 5m: ${res.load_5m ?? '—'} | Status: ${res.status}`;
-                            const queuePart = res.immich_queue_status ? ` | Immich Jobs: ${res.immich_queue_status}` : '';
-                            setTestResult(`${loadPart}${queuePart}`);
-                          } catch (e: any) {
-                            setTestResult(`[${inst.name}] Load probe failed: ${e.message}`);
+                          const res = await api.testLoadGuard({ instance_id: inst.id, instance: inst });
+                          if (res.error) {
+                            return { ok: false, text: `Load probe error: ${res.error}` };
                           }
+                          const queuePart = res.immich_queue_status ? ` | Immich Jobs: ${res.immich_queue_status}` : '';
+                          return {
+                            ok: true,
+                            text: `Load Probe OK -> 1m: ${res.load_1m} | 5m: ${res.load_5m ?? '—'} | Status: ${res.status}${queuePart}`,
+                          };
                         }}
                       />
                     )}
@@ -1212,6 +1558,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                             External shares here automatically inherit <strong>{inst.name}</strong>&apos;s Profile, Server Load Guard, and Admin API key for External Library Scans.
                           </span>
                           <button
+                            type="button"
                             onClick={() =>
                               setDraft({
                                 ...draft,
@@ -1235,20 +1582,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                             key={s.id}
                             source={s}
                             instances={draft.immich_instances}
+                            profiles={profiles}
                             hideInstanceSelector={true}
                             onChange={(nextSrc) => {
                               const next = [...draft.external_sources];
                               next[globalIdx] = nextSrc;
                               setDraft({ ...draft, external_sources: next });
                             }}
-                            onTest={async () => {
-                              try {
-                                const res = await api.testExternalSource(s);
-                                setTestResult(`[${inst.name}] Source "${s.name}" OK (${res.top_entries} top-level entries)`);
-                              } catch (e: any) {
-                                setTestResult(`[${inst.name}] External test failed: ${e.message}`);
-                              }
-                            }}
+                            onRequireLiveConfirm={onRequireLiveConfirm}
                             onDelete={() =>
                               setDraft({
                                 ...draft,
@@ -1263,79 +1604,52 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 );
               })()
             )}
-
-            <details className="glass-card p-4 text-xs" open={draft.immich_instances.length === 0}>
-              <summary className="cursor-pointer font-semibold text-slate-300">
-                Fallback Server Load Guard (used only for External Sources not linked to an Immich Instance)
-              </summary>
-              <div className="mt-3">
-                <LoadGuardEditor
-                  title="Default Fallback Load Guard"
-                  lg={draft.load_guard}
-                  showImmichJobsOption={false}
-                  onChange={(nextLg) => setDraft({ ...draft, load_guard: nextLg })}
-                  onTest={async () => {
-                    try {
-                      const res = await api.testLoadGuard(draft.load_guard);
-                      const loadPart = res.error
-                        ? `Fallback Load probe error: ${res.error}`
-                        : `Fallback Load Probe OK -> 1m: ${res.load_1m} | 5m: ${res.load_5m ?? '—'} | Status: ${res.status}`;
-                      setTestResult(loadPart);
-                    } catch (e: any) {
-                      setTestResult(`Fallback Load probe failed: ${e.message}`);
-                    }
-                  }}
-                />
-              </div>
-            </details>
           </div>
         );
       })()}
 
-      {/* 4. ALL SAMBA / EXTERNAL SOURCES */}
+      {/* 4. ALL SAMBA / EXTERNAL SOURCES (STANDALONE & LINKED) */}
       {subTab === 'external' && (
         <div className="space-y-3">
-          <div className="flex justify-between items-center">
+          <div className="flex flex-wrap justify-between items-center gap-2">
             <div>
-              <h3 className="text-sm font-semibold text-white">All External Sources (SMB / Mounted Volumes)</h3>
+              <h3 className="text-sm font-semibold text-white">Samba / External Sources (Standalone &amp; Linked)</h3>
               <p className="text-xs text-slate-400">
-                Manage standalone shares or link a share to any Immich Instance (also editable inside each Instance tab).
+                Add standalone SMB or Mounted Volume shares without any Immich Instance (complete with their own Conversion Profile &amp; Server Load Guard), or link a share to an existing Immich Instance.
               </p>
             </div>
             <button
+              type="button"
               onClick={() =>
                 setDraft({
                   ...draft,
-                  external_sources: [
-                    ...draft.external_sources,
-                    createBlankExternalSource(draft.immich_instances[0]?.id || ''),
-                  ],
+                  external_sources: [...draft.external_sources, createBlankExternalSource('')],
                 })
               }
-              className="btn-secondary text-xs"
+              className="btn-primary text-xs"
             >
-              <Plus className="w-3.5 h-3.5" /> Add External Source
+              <Plus className="w-3.5 h-3.5" /> Add Standalone External Share
             </button>
           </div>
+
+          {draft.external_sources.length === 0 && (
+            <div className="glass-card p-8 text-center text-xs text-slate-400">
+              No External Sources configured yet. Click <strong>Add Standalone External Share</strong> above to add a NAS SMB share or mounted volume.
+            </div>
+          )}
 
           {draft.external_sources.map((s, idx) => (
             <ExternalSourceCard
               key={s.id}
               source={s}
               instances={draft.immich_instances}
+              profiles={profiles}
               onChange={(nextSrc) => {
                 const next = [...draft.external_sources];
                 next[idx] = nextSrc;
                 setDraft({ ...draft, external_sources: next });
               }}
-              onTest={async () => {
-                try {
-                  const res = await api.testExternalSource(s);
-                  setTestResult(`Source "${s.name}" OK (${res.top_entries} top-level entries)`);
-                } catch (e: any) {
-                  setTestResult(`External test failed: ${e.message}`);
-                }
-              }}
+              onRequireLiveConfirm={onRequireLiveConfirm}
               onDelete={() =>
                 setDraft({
                   ...draft,

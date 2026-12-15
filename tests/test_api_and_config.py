@@ -44,6 +44,7 @@ def test_secret_masking_and_preservation(tmp_path: Path) -> None:
                 smb_share="photos",
                 smb_password="smb_secret_password",
                 immich_instance_id="inst-1",
+                load_guard=LoadGuardConfig(ssh_password="ext_lg_secret_pw"),
             )
         ],
     )
@@ -53,6 +54,7 @@ def test_secret_masking_and_preservation(tmp_path: Path) -> None:
     assert masked["immich_instances"][0]["users"][0]["api_key"] == "••••1234"
     assert masked["immich_instances"][0]["load_guard"]["ssh_password"] == "••••t_pw"
     assert masked["external_sources"][0]["smb_password"] == "••••word"
+    assert masked["external_sources"][0]["load_guard"]["ssh_password"] == "••••t_pw"
 
     # Saving back the masked payload must NOT overwrite the real secrets
     incoming = RootConfig.model_validate(masked)
@@ -60,6 +62,7 @@ def test_secret_masking_and_preservation(tmp_path: Path) -> None:
     assert saved.immich_instances[0].users[0].api_key == "supersecretapikey1234"
     assert saved.immich_instances[0].load_guard.ssh_password == "ssh_secret_pw"
     assert saved.external_sources[0].smb_password == "smb_secret_password"
+    assert saved.external_sources[0].load_guard.ssh_password == "ext_lg_secret_pw"
 
 
 def test_legacy_immich_users_migration_to_instances() -> None:

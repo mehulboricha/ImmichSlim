@@ -375,7 +375,7 @@ class PipelineManager:
                         if not ext_cfg:
                             raise RuntimeError(f"External source {item.get('source_id')} not found")
                         linked_inst = cfg.get_instance(ext_cfg.immich_instance_id) if ext_cfg.immich_instance_id else None
-                        item_lg = linked_inst.load_guard if linked_inst else cfg.get_primary_load_guard()[1]
+                        item_lg = linked_inst.load_guard if linked_inst else ext_cfg.load_guard
                         item_label = linked_inst.name if linked_inst else ext_cfg.name
                         item_q_fn = (
                             (lambda i=linked_inst, e=ext_cfg: _immich_queue_count(inst=i, ext_cfg=e))
@@ -442,7 +442,7 @@ class PipelineManager:
                     if creds:
                         scan_url, scan_key, _lbl = creds
                         linked_inst = cfg.get_instance(ext_cfg.immich_instance_id) if ext_cfg.immich_instance_id else None
-                        scan_lg = linked_inst.load_guard if linked_inst else cfg.get_primary_load_guard()[1]
+                        scan_lg = linked_inst.load_guard if linked_inst else ext_cfg.load_guard
                         await self.load_guard.wait_if_overloaded(
                             scan_lg,
                             stop_event=self._stop_event,

@@ -285,10 +285,18 @@ def test_per_instance_profile_resolution() -> None:
         users=[ImmichUserConfig(id="u2", name="U2", user_type="admin", api_key="k")],
     )
     ext2 = ExternalSourceConfig(id="ext-2", name="NAS Share", immich_instance_id="inst-2")
-    cfg = RootConfig(immich_instances=[inst1, inst2], external_sources=[ext2])
+    ext_standalone = ExternalSourceConfig(
+        id="ext-solo",
+        name="Standalone USB",
+        immich_instance_id="",
+        active_profile_id="universal_compatibility",
+        load_guard=LoadGuardConfig(enabled=True, max_load_threshold=4.5),
+    )
+    cfg = RootConfig(immich_instances=[inst1, inst2], external_sources=[ext2, ext_standalone])
 
     fallback = cfg.get_profile("immichslim_default")
     assert cfg.resolve_item_profile("internal", {"user_id": "u1"}, fallback, use_instance_profiles=True).id == "inst1_custom"
     assert cfg.resolve_item_profile("internal", {"user_id": "u2"}, fallback, use_instance_profiles=True).id == "4k_archival"
     assert cfg.resolve_item_profile("external", {"source_id": "ext-2"}, fallback, use_instance_profiles=True).id == "4k_archival"
+    assert cfg.resolve_item_profile("external", {"source_id": "ext-solo"}, fallback, use_instance_profiles=True).id == "universal_compatibility"
     assert cfg.resolve_item_profile("internal", {"user_id": "u1"}, fallback, use_instance_profiles=False).id == "immichslim_default"

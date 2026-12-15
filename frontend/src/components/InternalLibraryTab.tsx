@@ -17,6 +17,7 @@ interface InternalLibraryTabProps {
   instances: ImmichInstanceConfig[];
   profiles: ConversionProfile[];
   activeProfileId: string;
+  globalAgeDays: number;
   dryRun: boolean;
   onStartJob: (opts: {
     items: CandidateItem[];
@@ -32,6 +33,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   instances,
   profiles,
   activeProfileId,
+  globalAgeDays,
   dryRun,
   onStartJob,
   onRequireLiveConfirm,
@@ -40,10 +42,6 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   const [selectedInstance, setSelectedInstance] = useState('all');
   const [selectedUser, setSelectedUser] = useState('all');
   const [mediaFilter, setMediaFilter] = useState('all');
-  const [globalAgeDays, setGlobalAgeDays] = useState(365);
-  const [liveAgeMode, setLiveAgeMode] = useState<'same_as_global' | 'immediate' | 'custom_days'>('same_as_global');
-  const [liveCustomDays, setLiveCustomDays] = useState(30);
-  const [profileId, setProfileId] = useState(instances.length > 0 ? '__instance__' : activeProfileId);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [loading, setLoading] = useState(false);
   const [candidates, setCandidates] = useState<CandidateItem[]>([]);
@@ -62,7 +60,14 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   );
   const visibleUsers =
     selectedInstance === 'all' ? users : users.filter((u) => u.instance_id === selectedInstance);
-  const selectedProfile = profiles.find((p) => p.id === profileId) || profiles[0];
+  const effectiveProfileId = '__instance__';
+
+  const getItemProfile = (c?: CandidateItem): ConversionProfile | undefined => {
+    const inst = c ? instances.find((i) => i.id === c.instance_id) : undefined;
+    if (inst?.profile_override) return inst.profile_override;
+    const pid = inst?.active_profile_id || activeProfileId;
+    return profiles.find((p) => p.id === pid) || profiles[0];
+  };
 
   const handleScan = async () => {
     setLoading(true);
@@ -72,10 +77,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
         instance_id: selectedInstance,
         user_id: selectedUser,
         media_filter: mediaFilter,
-        global_age_days: globalAgeDays,
-        live_age_mode: liveAgeMode,
-        live_custom_days: liveCustomDays,
-        profile_id: profileId,
+        profile_id: effectiveProfileId,
       });
       setCandidates(res.candidates || []);
       setScanErrors(res.errors || []);
@@ -106,14 +108,15 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
 
   const triggerRun = (runDry: boolean, stripLiveOnly: boolean) => {
     if (selectedItems.length === 0) return;
-    const needsLiveConfirm =
-      (stripLiveOnly || selectedProfile?.live_photo.policy === 'strip') &&
-      !selectedProfile?.live_photo.strip_confirmed;
+    const needsLiveConfirm = selectedItems.some((item) => {
+      const prof = getItemProfile(item);
+      return (stripLiveOnly || prof?.live_photo.policy === 'strip') && !prof?.live_photo.strip_confirmed;
+    });
 
     const launch = () =>
       onStartJob({
         items: selectedItems,
-        profileId,
+        profileId: effectiveProfileId,
         dryRun: runDry,
         stripLiveOnly,
       });
@@ -130,25 +133,11 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
             <Cloud className="w-5 h-5 text-indigo-400" /> Internal Library (Immich REST API)
           </h1>
           <p className="text-xs text-slate-400">
-            Strict internal-only filter · External Library assets are automatically excluded
+            Strict internal-only filter · Using Profiles &amp; Age rules configured in Settings (Global Age: {globalAgeDays}d)
           </p>
         </div>
 
         <div className="flex items-center gap-2">
-          <select
-            value={profileId}
-            onChange={(e) => setProfileId(e.target.value)}
-            className="input-field w-auto py-1.5 text-xs"
-          >
-            {instances.length > 0 && (
-              <option value="__instance__">Profile: Auto (Per-Instance)</option>
-            )}
-            {profiles.map((p) => (
-              <option key={p.id} value={p.id}>
-                Profile: {p.name}
-              </option>
-            ))}
-          </select>
           <button onClick={handleScan} disabled={loading} className="btn-primary">
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             {loading ? 'Scanning...' : 'Scan Internal Assets'}
@@ -242,63 +231,6 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
                 {m.label}
               </button>
             ))}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80">
-          {/* Global Age Threshold */}
-          <div className="flex items-center gap-2 flex-wrap text-xs">
-            <span className="text-slate-400">Global Age:</span>
-            {[
-              { days: 180, label: '6 Months' },
-              { days: 365, label: '1 Year (Default)' },
-              { days: 730, label: '2 Years' },
-            ].map((opt) => (
-              <button
-                key={opt.days}
-                onClick={() => setGlobalAgeDays(opt.days)}
-                className={`px-2.5 py-1 rounded-lg border transition ${
-                  globalAgeDays === opt.days
-                    ? 'bg-indigo-500/20 border-indigo-500/40 text-indigo-300'
-                    : 'bg-slate-900 border-slate-700 text-slate-400'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-            <input
-              type="number"
-              min={0}
-              value={globalAgeDays}
-              onChange={(e) => setGlobalAgeDays(Math.max(0, Number(e.target.value)))}
-              className="w-20 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200"
-              title="Custom global age days"
-            />
-            <span className="text-slate-500">days</span>
-          </div>
-
-          {/* Inline Live Photo Age Override Pill */}
-          <div className="flex items-center gap-2 text-xs bg-amber-500/10 border border-amber-500/25 px-3 py-1.5 rounded-xl">
-            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-            <span className="text-amber-200 font-medium">Live Photo Age:</span>
-            <select
-              value={liveAgeMode}
-              onChange={(e) => setLiveAgeMode(e.target.value as any)}
-              className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-0.5 text-xs text-slate-200"
-            >
-              <option value="same_as_global">Same as Global ({globalAgeDays}d)</option>
-              <option value="immediate">Immediate (0 days)</option>
-              <option value="custom_days">Custom Days</option>
-            </select>
-            {liveAgeMode === 'custom_days' && (
-              <input
-                type="number"
-                min={0}
-                value={liveCustomDays}
-                onChange={(e) => setLiveCustomDays(Math.max(0, Number(e.target.value)))}
-                className="w-16 bg-slate-900 border border-slate-700 rounded-lg px-2 py-0.5 text-xs text-slate-200"
-              />
-            )}
           </div>
         </div>
       </div>
@@ -447,7 +379,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
-                            onVisualCompare(c, profileId);
+                            onVisualCompare(c, effectiveProfileId);
                           }}
                           className="text-[10px] text-indigo-300 hover:text-indigo-200 underline"
                         >

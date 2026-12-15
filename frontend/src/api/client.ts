@@ -80,7 +80,13 @@ export const api = {
   testLoadGuard: (
     payload:
       | LoadGuardConfig
-      | { instance_id?: string; instance?: ImmichInstanceConfig; load_guard?: LoadGuardConfig }
+      | {
+          instance_id?: string;
+          instance?: ImmichInstanceConfig;
+          external_source_id?: string;
+          external_source?: ExternalSourceConfig;
+          load_guard?: LoadGuardConfig;
+        }
   ) =>
     request<any>('/api/load/test', { method: 'POST', body: JSON.stringify(payload) }),
   getDashboardStats: () => request<any>('/api/dashboard/stats'),

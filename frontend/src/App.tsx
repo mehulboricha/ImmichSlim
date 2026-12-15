@@ -383,6 +383,7 @@ export default function App() {
               instances={config.immich_instances || []}
               profiles={profiles}
               activeProfileId={config.app.active_profile_id}
+              globalAgeDays={config.performance.global_age_days}
               dryRun={config.app.dry_run}
               onStartJob={(opts) => handleStartJob('internal', opts)}
               onRequireLiveConfirm={(cb) => setLiveConfirmAction(() => cb)}
@@ -399,6 +400,7 @@ export default function App() {
               instances={config.immich_instances || []}
               profiles={profiles}
               activeProfileId={config.app.active_profile_id}
+              globalAgeDays={config.performance.global_age_days}
               dryRun={config.app.dry_run}
               onToggleExclusion={async (sourceId, folderName) => {
                 const updatedSources = config.external_sources.map((s) => {

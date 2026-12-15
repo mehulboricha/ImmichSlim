@@ -77,23 +77,36 @@ def get_runtime() -> AppRuntime:
 
 async def _poll_all_load_guards(rt: AppRuntime, cfg: RootConfig) -> None:
     enabled_insts = [inst for inst in cfg.immich_instances if inst.enabled]
-    if enabled_insts:
-        primary_inst, _ = cfg.get_primary_load_guard()
-        active_ids = {inst.id for inst in enabled_insts}
+    standalone_exts = [
+        ext for ext in cfg.external_sources if ext.enabled and not ext.immich_instance_id and ext.load_guard.enabled
+    ]
+    if enabled_insts or standalone_exts:
+        primary_inst, primary_lg = cfg.get_primary_load_guard()
+        active_ids = {inst.id for inst in enabled_insts} | {ext.id for ext in standalone_exts}
         for stale_id in [k for k in list(rt.load_guard.instance_readings) if k not in active_ids]:
             rt.load_guard.instance_readings.pop(stale_id, None)
-        await asyncio.gather(
-            *(
-                rt.load_guard.probe_instance(
-                    inst.id,
-                    inst.name,
-                    inst.load_guard,
-                    update_primary=bool(primary_inst and inst.id == primary_inst.id),
-                    record_db=bool(primary_inst and inst.id == primary_inst.id),
-                )
-                for inst in enabled_insts
+        tasks = [
+            rt.load_guard.probe_instance(
+                inst.id,
+                inst.name,
+                inst.load_guard,
+                update_primary=bool(primary_inst and inst.id == primary_inst.id),
+                record_db=bool(primary_inst and inst.id == primary_inst.id),
             )
-        )
+            for inst in enabled_insts
+        ]
+        for idx, ext in enumerate(standalone_exts):
+            is_prim = not enabled_insts and idx == 0
+            tasks.append(
+                rt.load_guard.probe_instance(
+                    ext.id,
+                    f"External: {ext.name}",
+                    ext.load_guard,
+                    update_primary=is_prim,
+                    record_db=is_prim,
+                )
+            )
+        await asyncio.gather(*tasks)
     elif cfg.load_guard.enabled:
         await rt.load_guard.probe(cfg.load_guard)
 
@@ -108,6 +121,10 @@ async def _background_load_poller(rt: AppRuntime) -> None:
                 inst.load_guard.poll_interval_sec
                 for inst in cfg.immich_instances
                 if inst.enabled and inst.load_guard.enabled
+            ] + [
+                ext.load_guard.poll_interval_sec
+                for ext in cfg.external_sources
+                if ext.enabled and not ext.immich_instance_id and ext.load_guard.enabled
             ]
             interval = min(intervals) if intervals else cfg.load_guard.poll_interval_sec
             await asyncio.sleep(max(3, interval))
@@ -429,19 +446,30 @@ async def test_load_guard(body: dict[str, Any]) -> dict[str, Any]:
     root_cfg = rt.cfg_mgr.get()
     instance_id = body.get("instance_id")
     raw_instance = body.get("instance")
+    ext_source_id = body.get("external_source_id")
+    raw_ext = body.get("external_source")
     raw_lg = body.get("load_guard") if "load_guard" in body else body
 
     target_inst: ImmichInstanceConfig | None = None
+    target_ext: ExternalSourceConfig | None = None
     if raw_instance:
         draft_inst = ImmichInstanceConfig.model_validate(raw_instance)
         merged_tmp = merge_masked_secrets(RootConfig(immich_instances=[draft_inst]), root_cfg)
         target_inst = merged_tmp.immich_instances[0]
         lg_cfg = target_inst.load_guard
+    elif raw_ext:
+        draft_ext = ExternalSourceConfig.model_validate(raw_ext)
+        merged_tmp = merge_masked_secrets(RootConfig(external_sources=[draft_ext]), root_cfg)
+        target_ext = merged_tmp.external_sources[0]
+        lg_cfg = target_ext.load_guard
     else:
         lg_cfg = LoadGuardConfig.model_validate(raw_lg)
         if instance_id:
             target_inst = root_cfg.get_instance(str(instance_id))
             existing_lg = target_inst.load_guard if target_inst else root_cfg.load_guard
+        elif ext_source_id:
+            target_ext = next((e for e in root_cfg.external_sources if e.id == str(ext_source_id)), None)
+            existing_lg = target_ext.load_guard if target_ext else root_cfg.load_guard
         else:
             existing_lg = root_cfg.load_guard
         if lg_cfg.ssh_password.startswith("••••"):
@@ -451,17 +479,21 @@ async def test_load_guard(body: dict[str, Any]) -> dict[str, Any]:
         reading = await rt.load_guard.probe_instance(
             target_inst.id, target_inst.name, lg_cfg, update_primary=False, record_db=False
         )
+    elif target_ext is not None:
+        reading = await rt.load_guard.probe_instance(
+            target_ext.id, f"External: {target_ext.name}", lg_cfg, update_primary=False, record_db=False
+        )
     else:
         reading = await rt.load_guard.probe(lg_cfg, record_db=False)
     out = reading.to_dict()
 
     if lg_cfg.check_immich_jobs:
-        creds = resolve_admin_immich_credentials(root_cfg, instance=target_inst)
+        creds = resolve_admin_immich_credentials(root_cfg, instance=target_inst, external_source=target_ext)
         if not creds:
             out["immich_queue_status"] = (
                 "No enabled Admin user configured in this Immich Instance"
                 if target_inst is not None
-                else "No enabled Admin user found across Immich Instances"
+                else "No Immich Admin API credentials configured"
             )
         else:
             url, key, label = creds
@@ -671,8 +703,7 @@ def scan_external(
             continue
         if source_id != "all" and src.id != source_id:
             continue
-        linked_inst = cfg.get_instance(src.immich_instance_id) if src.immich_instance_id else None
-        base_prof = linked_inst.get_effective_profile(cfg) if linked_inst else cfg.get_profile(None)
+        base_prof = src.get_effective_profile(cfg)
         prof = explicit_prof or _apply_live_overrides(base_prof, live_age_mode, live_custom_days)
         try:
             cands = scan_external_candidates(
@@ -819,7 +850,13 @@ async def undo_job(job_id: str) -> dict[str, Any]:
 async def visual_preview(req: VisualPreviewRequest) -> dict[str, Any]:
     rt = get_runtime()
     cfg = rt.cfg_mgr.get()
-    prof = cfg.get_profile(req.profile_id)
+    use_inst_prof = not req.profile_id or req.profile_id == "__instance__"
+    prof = cfg.resolve_item_profile(
+        req.mode,
+        {"user_id": req.user_id, "source_id": req.source_id},
+        cfg.get_profile(None if use_inst_prof else req.profile_id),
+        use_instance_profiles=use_inst_prof,
+    )
     media_type = "video" if req.media_type == "video" else "photo"
     out_name = build_output_filename(req.filename, media_type, prof)
 
