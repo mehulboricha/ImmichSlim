@@ -427,6 +427,64 @@ class PipelineManager:
             self.temp_mgr.shutdown_wipe()
             await self.emit_state()
 
+    async def _upload_and_transfer_immich_asset(
+        self,
+        client: ImmichClient,
+        asset_id: str,
+        dst_local: Path,
+        item: dict[str, Any],
+    ) -> str:
+        """Upload replacement asset, verify remotely, and transfer all Immich metadata (albums, tags, UI edits, stacks)."""
+        albums = await client.get_asset_albums(asset_id)
+        full_orig = await client.get_asset(asset_id)
+        orig_exif = full_orig.get("exifInfo") or {}
+        uploaded = await client.upload_asset(
+            dst_local,
+            file_created_at=item.get("file_created_at") or datetime.now(timezone.utc).isoformat(),
+            file_modified_at=item.get("file_modified_at") or datetime.now(timezone.utc).isoformat(),
+            is_favorite=bool(full_orig.get("isFavorite", item.get("is_favorite"))),
+        )
+        new_id = uploaded.get("id", "")
+        if not new_id or new_id == asset_id:
+            raise RuntimeError(
+                f"Immich upload did not return a distinct new asset ID (got '{new_id}') — original preserved"
+            )
+        remote_new = await client.get_asset(new_id)
+        if remote_new.get("id") != new_id or remote_new.get("isTrashed"):
+            raise RuntimeError(f"Uploaded replacement {new_id} failed remote verification — original preserved")
+
+        for alb in albums:
+            if alb.get("id"):
+                await client.add_asset_to_album(alb["id"], new_id)
+        tag_ids = [t["id"] for t in (full_orig.get("tags") or []) if t.get("id")]
+        if tag_ids:
+            await client.assign_tags([new_id], tag_ids)
+
+        upd: dict[str, Any] = {}
+        if orig_exif.get("description") or item.get("description"):
+            upd["description"] = orig_exif.get("description") or item["description"]
+        if full_orig.get("isArchived") or item.get("is_archived"):
+            upd["visibility"] = "archive"
+        if orig_exif.get("rating") is not None or item.get("rating") is not None:
+            upd["rating"] = orig_exif.get("rating") if orig_exif.get("rating") is not None else item["rating"]
+        if orig_exif.get("dateTimeOriginal"):
+            upd["dateTimeOriginal"] = orig_exif["dateTimeOriginal"]
+        if orig_exif.get("latitude") is not None and orig_exif.get("longitude") is not None:
+            upd["latitude"] = orig_exif["latitude"]
+            upd["longitude"] = orig_exif["longitude"]
+        if upd:
+            await client.update_asset(new_id, upd)
+
+        stack_id = (full_orig.get("stack") or {}).get("id") or full_orig.get("stackId") or item.get("stack_id")
+        if stack_id:
+            try:
+                stack_data = await client.get_stack(stack_id)
+                stack_assets = [a["id"] for a in stack_data.get("assets", []) if a.get("id") and a.get("id") != asset_id]
+                await client.create_stack([new_id, *stack_assets])
+            except Exception:
+                pass
+        return new_id
+
     async def _process_internal_item(
         self,
         cfg: RootConfig,
@@ -487,33 +545,7 @@ class PipelineManager:
                             raise RuntimeError(f"Motion Photo verification failed: {ver.reason}")
                         new_size = dst_local.stat().st_size
                         bytes_saved = max(0, orig_size - new_size)
-                        albums = await client.get_asset_albums(asset_id)
-                        uploaded = await client.upload_asset(
-                            dst_local,
-                            file_created_at=item.get("file_created_at") or datetime.now(timezone.utc).isoformat(),
-                            file_modified_at=item.get("file_modified_at") or datetime.now(timezone.utc).isoformat(),
-                            is_favorite=bool(item.get("is_favorite")),
-                        )
-                        new_id = uploaded.get("id", "")
-                        if not new_id or new_id == asset_id:
-                            raise RuntimeError(
-                                f"Immich upload did not return a distinct new asset ID (got '{new_id}') — original preserved"
-                            )
-                        remote_new = await client.get_asset(new_id)
-                        if remote_new.get("id") != new_id or remote_new.get("isTrashed"):
-                            raise RuntimeError(f"Uploaded asset {new_id} failed remote verification — original preserved")
-                        for alb in albums:
-                            if alb.get("id"):
-                                await client.add_asset_to_album(alb["id"], new_id)
-                        upd: dict[str, Any] = {}
-                        if item.get("description"):
-                            upd["description"] = item["description"]
-                        if item.get("is_archived"):
-                            upd["visibility"] = "archive"
-                        if item.get("rating") is not None:
-                            upd["rating"] = item["rating"]
-                        if upd:
-                            await client.update_asset(new_id, upd)
+                        new_id = await self._upload_and_transfer_immich_asset(client, asset_id, dst_local, item)
                         await client.trash_assets([asset_id])
                         self.state.processed += 1
                         self.state.succeeded += 1
@@ -710,42 +742,7 @@ class PipelineManager:
 
             worker.stage = "Upload/Write"
             await self.emit_state()
-            albums = await client.get_asset_albums(asset_id)
-            uploaded = await client.upload_asset(
-                dst_local,
-                file_created_at=item.get("file_created_at") or datetime.now(timezone.utc).isoformat(),
-                file_modified_at=item.get("file_modified_at") or datetime.now(timezone.utc).isoformat(),
-                is_favorite=bool(item.get("is_favorite")),
-            )
-            new_id = uploaded.get("id", "")
-            if not new_id or new_id == asset_id:
-                raise RuntimeError(
-                    f"Immich upload did not return a distinct new asset ID (got '{new_id}') — original preserved"
-                )
-            remote_new = await client.get_asset(new_id)
-            if remote_new.get("id") != new_id or remote_new.get("isTrashed"):
-                raise RuntimeError(f"Uploaded replacement {new_id} failed remote verification — original preserved")
-
-            for alb in albums:
-                if alb.get("id"):
-                    await client.add_asset_to_album(alb["id"], new_id)
-            update_payload: dict[str, Any] = {}
-            if item.get("description"):
-                update_payload["description"] = item["description"]
-            if item.get("is_archived"):
-                update_payload["visibility"] = "archive"
-            if item.get("rating") is not None:
-                update_payload["rating"] = item["rating"]
-            if update_payload:
-                await client.update_asset(new_id, update_payload)
-
-            if item.get("stack_id") and new_id:
-                try:
-                    stack_data = await client.get_stack(item["stack_id"])
-                    stack_assets = [a["id"] for a in stack_data.get("assets", []) if a.get("id") and a.get("id") != asset_id]
-                    await client.create_stack([new_id, *stack_assets])
-                except Exception:
-                    pass
+            new_id = await self._upload_and_transfer_immich_asset(client, asset_id, dst_local, item)
 
             worker.stage = "Safe Trash"
             await self.emit_state()
@@ -1059,6 +1056,17 @@ class PipelineManager:
             worker.stage = "Safe Trash"
             await self.emit_state()
             if out_rel != rel_path:
+                # Preserve companion .xmp sidecar if present on external volume/share
+                xmp_orig = f"{rel_path}.xmp"
+                if await loop.run_in_executor(None, backend.exists, xmp_orig):
+                    xmp_local = work_dir / "sidecar.xmp"
+                    await loop.run_in_executor(None, backend.copy_to_temp, xmp_orig, xmp_local)
+                    await loop.run_in_executor(None, backend.write_from_temp, xmp_local, f"{out_rel}.xmp")
+                    if ext_cfg.trash_mode == "direct_delete":
+                        await loop.run_in_executor(None, backend.delete_file, xmp_orig)
+                    else:
+                        await loop.run_in_executor(None, backend.move_to_mirror_trash, xmp_orig)
+
                 if ext_cfg.trash_mode == "direct_delete":
                     await loop.run_in_executor(None, backend.delete_file, rel_path)
                 else:

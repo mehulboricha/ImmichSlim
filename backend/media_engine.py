@@ -321,12 +321,21 @@ class ExifToolRunner:
         converted: Path,
         reset_orientation: bool = False,
     ) -> None:
-        """Copy all EXIF/IPTC/XMP/QuickTime tags + timezone offsets + GPS from original to converted."""
+        """Copy all EXIF/IPTC/XMP/ICC/QuickTime/Keys/UserData tags + timezone offsets + GPS + mtime."""
         args = [
             "-TagsFromFile",
             str(original),
             "-All:All",
+            "-EXIF:All",
+            "-IPTC:All",
+            "-XMP-dc:Description<IPTC:Caption-Abstract",
+            "-XMP-dc:Subject<IPTC:Keywords",
+            "-XMP-dc:Creator<IPTC:By-line",
+            "-XMP:All",
+            "-ICC_Profile:All",
+            "-QuickTime:All",
             "-Keys:All",
+            "-UserData:All",
             "-QuickTime:CreateDate",
             "-QuickTime:ModifyDate",
             "-QuickTime:CreationDate",
@@ -344,6 +353,10 @@ class ExifToolRunner:
             raise RuntimeError(f"ExifTool failed to copy metadata to {converted.name}: {out.strip()}")
         if reset_orientation:
             self.execute(["-Orientation=1", "-n", "-overwrite_original", str(converted)])
+        try:
+            shutil.copystat(original, converted)
+        except OSError:
+            pass
 
 
 _EXIFTOOL_SINGLETON = ExifToolRunner()
@@ -417,13 +430,22 @@ def _parse_exif_dt(raw: str) -> datetime | None:
             return None
 
 
+def _first_tag(meta: dict[str, Any], tag_names: tuple[str, ...]) -> str:
+    """Return the first non-empty tag value matching any Group0/Group1 suffix (e.g. ':Make')."""
+    for name in tag_names:
+        for k, v in meta.items():
+            if (k == name or k.endswith(f":{name}")) and v is not None and str(v).strip():
+                return str(v).strip()
+    return ""
+
+
 def summarize_metadata(meta: dict[str, Any], probe: MediaProbe | None = None) -> dict[str, Any]:
     """Produce a clean UI-friendly metadata summary for Metadata Diff Inspector."""
     dt_raw, dt_tag = extract_creation_datetime(meta)
     lat, lon = extract_gps(meta)
-    make = meta.get("EXIF:Make") or meta.get("QuickTime:Make") or meta.get("Keys:Make") or ""
-    model = meta.get("EXIF:Model") or meta.get("QuickTime:Model") or meta.get("Keys:Model") or ""
-    icc = meta.get("ICC_Profile:ProfileDescription") or meta.get("ICC_Profile:ColorSpaceData") or ""
+    make = _first_tag(meta, ("Make",))
+    model = _first_tag(meta, ("Model",))
+    icc = _first_tag(meta, ("ProfileDescription", "ColorSpaceData"))
 
     out: dict[str, Any] = {
         "creation_date": dt_raw,
@@ -513,6 +535,29 @@ def verify_converted_media(
                 checks=checks,
             )
         checks["gps_preserved"] = True
+
+    # 2.5 Camera Make/Model & EXIF OffsetTimeOriginal check
+    orig_make = _first_tag(orig_meta, ("Make",))
+    orig_model = _first_tag(orig_meta, ("Model",))
+    new_make = _first_tag(new_meta, ("Make",))
+    new_model = _first_tag(new_meta, ("Model",))
+    if orig_make and not new_make:
+        return VerificationResult(ok=False, reason=f"Camera Make '{orig_make}' missing in converted file", checks=checks)
+    if orig_model and not new_model:
+        return VerificationResult(ok=False, reason=f"Camera Model '{orig_model}' missing in converted file", checks=checks)
+    if orig_make or orig_model:
+        checks["make_model_preserved"] = True
+
+    orig_offset = _first_tag(orig_meta, ("OffsetTimeOriginal",))
+    new_offset = _first_tag(new_meta, ("OffsetTimeOriginal",))
+    if orig_offset and not new_offset:
+        return VerificationResult(
+            ok=False,
+            reason=f"EXIF OffsetTimeOriginal '{orig_offset}' lost during conversion",
+            checks=checks,
+        )
+    if orig_offset:
+        checks["offset_preserved"] = new_offset
 
     # 3. Video stream & duration check
     if media_type == "video":
@@ -630,10 +675,16 @@ def convert_photo(
                     if res.returncode == 0 and dst_path.exists():
                         engine_used = "avifenc"
                     else:
-                        work.save(dst_path, format="AVIF", quality=opts.quality)
+                        save_kwargs = {"quality": opts.quality}
+                        if icc_profile:
+                            save_kwargs["icc_profile"] = icc_profile
+                        work.save(dst_path, format="AVIF", **save_kwargs)
                         engine_used = "pillow-avif"
                 else:
-                    work.save(dst_path, format="AVIF", quality=opts.quality)
+                    save_kwargs = {"quality": opts.quality}
+                    if icc_profile:
+                        save_kwargs["icc_profile"] = icc_profile
+                    work.save(dst_path, format="AVIF", **save_kwargs)
                     engine_used = "pillow-avif"
 
     et.copy_metadata(src_path, dst_path, reset_orientation=pixels_transposed)

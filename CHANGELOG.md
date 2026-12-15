@@ -19,7 +19,7 @@ All notable changes to **ImmichSlim** are documented in this file.
 - **Atomic Writes & No-Overwrite Guard (`backend/external_source.py`, `backend/pipeline.py`):** External writes go through `.immichslim_part` + size verification + `os.replace`/`smbclient.replace`, refuse to clobber existing output files, append timestamps on `_ImmichSlim_Trash` collisions, and automatically roll back same-path moves on write failure.
 - **Remote Immich Upload Verification (`backend/pipeline.py`, `backend/immich_client.py`):** Verifies `new_id != asset_id` and `GET /api/assets/{new_id}` before trashing the original, and downloads originals via `.part` temp files.
 - **Outer JPEG Marker Walker (`backend/motion_photo.py`):** Walks outer JPEG segments past APP1 EXIF thumbnails so embedded thumbnail EOIs never cause premature truncation.
-- **Strict Pixel & Timezone Verification (`backend/media_engine.py`):** Full `Image.load()` pixel verification for photos, video stream verification, ExifTool `-stay_open` auto-respawn + error checks, and timezone-preservation enforcement.
+- **Strict Pixel, Metadata & Timezone Verification (`backend/media_engine.py`, `backend/pipeline.py`):** Full `Image.load()` pixel verification for photos, video stream verification, expanded ExifTool copy (`-EXIF:All -IPTC:All -XMP:All -ICC_Profile:All -QuickTime:All -Keys:All -UserData:All` + `shutil.copystat`), verification of `Make`/`Model` and `OffsetTimeOriginal`, `.xmp` sidecar transfer in External mode, and Immich tag/UI-edited date/GPS/rating/stack transfer in Internal mode.
 
 ## [1.0.0] - 2026-12-16
 

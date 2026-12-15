@@ -114,7 +114,9 @@ ImmichSlim/
 
 ### ExifTool `-stay_open` & Verification
 - Persistent `ExifToolRunner` (`exiftool -stay_open True -@ -`) copies tags using:
-  `-TagsFromFile <original> -All:All -Keys:All -QuickTime:CreateDate -QuickTime:ModifyDate -QuickTime:CreationDate -Keys:GPSCoordinates -UserData:GPSCoordinates -GPSLatitude -GPSLongitude -Make -Model -overwrite_original`.
+  `-TagsFromFile <original> -All:All -EXIF:All -IPTC:All -XMP:All -ICC_Profile:All -QuickTime:All -Keys:All -UserData:All -QuickTime:CreateDate -QuickTime:ModifyDate -QuickTime:CreationDate -Keys:GPSCoordinates -UserData:GPSCoordinates -GPSLatitude -GPSLongitude -Make -Model -overwrite_original` and preserves file `mtime`/`atime` via `shutil.copystat`.
+- Internal mode fetches the live asset record (`GET /api/assets/{id}`) and transfers `albums`, `tags` (`PUT /api/tags/assets`), `isFavorite`, `isArchived`, `description`, `rating`, `stack`, and Immich UI-edited `dateTimeOriginal`/`latitude`/`longitude` onto the replacement asset before trashing the original.
+- External mode preserves companion `<rel_path>.xmp` sidecars alongside converted outputs.
 - Resets `Orientation=1` if Pillow transposed pixels.
 - `verify_converted_media` checks file size > 0, creation date/timezone match (`QuickTime:CreationDate` prioritized), GPS coordinates match, and video duration match before upload/write.
 - **Data-Loss Prevention Guardrails:**

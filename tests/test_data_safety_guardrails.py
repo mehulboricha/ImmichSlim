@@ -131,6 +131,9 @@ async def test_internal_never_trashes_original_if_upload_unverified(tmp_path: Pa
         async def get_asset_albums(self, _aid: str) -> list:
             return []
 
+        async def get_asset(self, aid: str) -> dict:
+            return {"id": aid, "isTrashed": False, "exifInfo": {}}
+
         async def upload_asset(self, *_args, **_kwargs) -> dict:
             # Simulate Immich deduplicating back to the same asset ID or missing ID
             return {"id": ""}
@@ -199,4 +202,118 @@ async def test_external_refuses_to_overwrite_existing_destination(tmp_path: Path
     assert cfg.external_sources[0].trash_mode == "mirror_trash"
     assert existing_out.read_bytes() == b"do-not-overwrite-me"
     pipeline.temp_mgr.shutdown_wipe()
+    db.close()
+
+
+def test_full_exif_iptc_xmp_make_model_and_offset_preserved(tmp_path: Path) -> None:
+    if not shutil.which("exiftool"):
+        pytest.skip("exiftool not installed")
+
+    from backend.config import PhotoConversionOptions
+    from backend.media_engine import convert_photo
+
+    src = tmp_path / "photo.jpg"
+    dst = tmp_path / "photo.heic"
+    Image.new("RGB", (128, 128), color=(45, 110, 195)).save(src, format="JPEG")
+
+    et = ExifToolRunner()
+    try:
+        et.execute(
+            [
+                "-EXIF:Make=Apple",
+                "-EXIF:Model=iPhone 16 Pro",
+                "-EXIF:DateTimeOriginal=2025:07:20 18:45:12",
+                "-EXIF:OffsetTimeOriginal=+05:30",
+                "-EXIF:GPSLatitude=19.0760",
+                "-EXIF:GPSLatitudeRef=N",
+                "-EXIF:GPSLongitude=72.8777",
+                "-EXIF:GPSLongitudeRef=E",
+                "-XMP:Description=Sunset at Marine Drive",
+                "-IPTC:Caption-Abstract=Sunset at Marine Drive",
+                "-IPTC:Keywords=sunset",
+                "-overwrite_original",
+                str(src),
+            ]
+        )
+
+        convert_photo(src, dst, PhotoConversionOptions(target_format="heic", quality=85), exiftool=et)
+        ver = verify_converted_media(src, dst, "photo", exiftool=et)
+        assert ver.ok is True, ver.reason
+        assert ver.checks.get("make_model_preserved") is True
+        assert ver.checks.get("offset_preserved") == "+05:30"
+        assert ver.checks.get("gps_preserved") is True
+
+        dst_meta = et.read_metadata(dst)
+        assert dst_meta.get("IFD0:Make") == "Apple"
+        assert dst_meta.get("IFD0:Model") == "iPhone 16 Pro"
+        assert dst_meta.get("XMP-dc:Description") == "Sunset at Marine Drive"
+        # HEIC stores legacy IPTC keywords/captions cleanly in XMP-dc
+        assert dst_meta.get("XMP-dc:Subject") == "sunset"
+    finally:
+        et.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_immich_ui_metadata_tags_rating_edits_transferred(tmp_path: Path) -> None:
+    db = Database(tmp_path / "db.sqlite")
+    temp_mgr = TempManager(tmp_path / ".temp")
+    guard = LoadGuard(db=db)
+    pipeline = PipelineManager(db, temp_mgr, guard)
+
+    dst_local = tmp_path / "converted.heic"
+    dst_local.write_bytes(b"heic-data")
+
+    assigned_tags: list = []
+    updated_payloads: list = []
+    added_albums: list = []
+
+    class RichFakeClient:
+        async def get_asset_albums(self, _aid: str) -> list:
+            return [{"id": "alb-1"}]
+
+        async def get_asset(self, aid: str) -> dict:
+            if aid == "old-1":
+                return {
+                    "id": "old-1",
+                    "isFavorite": True,
+                    "isArchived": True,
+                    "tags": [{"id": "tag-1", "name": "Family"}],
+                    "exifInfo": {
+                        "description": "Immich UI caption",
+                        "rating": 5,
+                        "dateTimeOriginal": "2024-03-10T10:00:00+05:30",
+                        "latitude": 12.9716,
+                        "longitude": 77.5946,
+                    },
+                }
+            return {"id": aid, "isTrashed": False}
+
+        async def upload_asset(self, *_a, **_kw) -> dict:
+            return {"id": "new-2"}
+
+        async def add_asset_to_album(self, alb_id: str, new_id: str) -> None:
+            added_albums.append((alb_id, new_id))
+
+        async def assign_tags(self, asset_ids: list[str], tag_ids: list[str]) -> None:
+            assigned_tags.append((asset_ids, tag_ids))
+
+        async def update_asset(self, new_id: str, payload: dict) -> dict:
+            updated_payloads.append((new_id, payload))
+            return {}
+
+    new_id = await pipeline._upload_and_transfer_immich_asset(
+        RichFakeClient(),  # type: ignore[arg-type]
+        "old-1",
+        dst_local,
+        {"id": "old-1"},
+    )
+    assert new_id == "new-2"
+    assert added_albums == [("alb-1", "new-2")]
+    assert assigned_tags == [(["new-2"], ["tag-1"])]
+    assert updated_payloads[0][1]["rating"] == 5
+    assert updated_payloads[0][1]["visibility"] == "archive"
+    assert updated_payloads[0][1]["description"] == "Immich UI caption"
+    assert updated_payloads[0][1]["dateTimeOriginal"] == "2024-03-10T10:00:00+05:30"
+    assert updated_payloads[0][1]["latitude"] == 12.9716
+    assert updated_payloads[0][1]["longitude"] == 77.5946
     db.close()

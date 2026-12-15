@@ -301,6 +301,18 @@ class ImmichClient:
             resp.raise_for_status()
             return resp.json()
 
+    async def assign_tags(self, asset_ids: list[str], tag_ids: list[str]) -> None:
+        """Bulk assign Immich tags to assets via PUT /api/tags/assets."""
+        if not asset_ids or not tag_ids:
+            return
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.put(
+                f"{self.api_url}/tags/assets",
+                headers=self._headers(),
+                json={"assetIds": asset_ids, "tagIds": tag_ids},
+            )
+            resp.raise_for_status()
+
 
 def classify_internal_candidates(
     assets: list[dict[str, Any]],
