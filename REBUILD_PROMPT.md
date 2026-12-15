@@ -111,7 +111,7 @@ ImmichSlim/
 - Scale based on short edge (`min(width, height) > max_h`) with even `-2` dimensions so portrait iPhone 4K videos (`2160x3840`) scale cleanly to `1080x1920` without ever upscaling.
 - Audio: `-c:a copy` by default with automatic retry fallback to `aac 192k` if stream copy is incompatible with container.
 - Auto-skip videos whose filename stem ends with the target suffix OR any suffix in `skip_optimized_suffixes` (default: `["_h265", "_av1", "_h264", "_hevc"]` — ensuring `_h265` videos are always skipped across all profiles).
-- Optional Smart Pre-Skip (`skip_if_already_target_codec`, `skip_if_max_bitrate_mbps`) skips videos already encoded in target codec within resolution/bitrate limits.
+- Smart Pre-Skip (`skip_if_already_target_codec=True` by default, plus optional `skip_if_max_bitrate_mbps`) skips videos already encoded in target codec within resolution/bitrate limits.
 - Visual Quality Inspector (`generate_visual_comparison` + `POST /api/inspector/visual-preview`) computes SSIM & PSNR via `ffmpeg` and returns matched before/after preview PNGs for the interactive split-slider.
 - macOS `PowerGuard` (`backend/power_guard.py`) spawns `caffeinate -dimsu` during active batches and supports optional battery-level pausing.
 
@@ -142,7 +142,7 @@ ImmichSlim/
 - Android Motion Photo stripping (`backend/motion_photo.py`): detects trailing MP4 boxes inside `.MP.jpg` / `MVIMG*.jpg` and strips cleanly while clearing `GCamera` XMP tags.
 - One-Click Batch Rollback (`POST /api/jobs/{job_id}/undo`) and External `_ImmichSlim_Trash` Review/Restore/Purge Manager (`/api/external/trash*`).
 - Rich Dry-Run Pre-Flight Impact Report (`GET /api/jobs/{job_id}/report`) with category breakdown and historical FPS runtime estimate.
-- Optional Immich Server Job-Queue Guard (`check_immich_jobs` polling `GET /api/jobs`) integrated into `LoadGuard`.
+- Optional Immich Server Job-Queue Guard (`check_immich_jobs` polling `GET /api/jobs`) integrated into `LoadGuard`; resolves Admin API key via dedicated Load Guard Admin fields, `is_admin=True` user (auto-detected via `GET /api/users/me`), or External Source Admin key.
 
 ### Mode 2: External Library (`backend/external_source.py`)
 - Supports both `SmbBackend` (`smbprotocol`) and `VolumeBackend` (`/Volumes/...`).
@@ -170,6 +170,7 @@ ImmichSlim/
 - Default credentials: username `ImmichSlim`, password `ImmichSlim` (auto-hashed via PBKDF2-HMAC-SHA256 with random 16-byte salt on first `ConfigManager.load()`, stored in `./data/config.yaml`, with `session_secret` auto-generated).
 - All `/api/*` routes (except `/api/health`, `/api/auth/status`, `/api/auth/login`, `/api/auth/logout`) and `/ws/events` WebSocket require an active `immichslim_session` HttpOnly cookie or `Authorization: Bearer` token when `auth.enabled` is `True`.
 - `POST /api/auth/change-credentials` rotates username/password, clears `is_default_password`, and refreshes the session cookie. `password_hash` and `session_secret` are always masked in `GET /api/config`.
+- Frontend uses clean History API per-page URLs (`/dashboard`, `/internal`, `/external`, `/studio`, `/inspector`, `/settings/<subtab>`, `/history`) paired with FastAPI SPA fallback so browser refresh and Back/Forward navigation preserve the active view.
 
 ---
 

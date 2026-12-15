@@ -10,10 +10,12 @@ from PIL import Image
 
 from backend.config import (
     ExternalSourceConfig,
+    ImmichUserConfig,
     LoadGuardConfig,
     RootConfig,
     VideoConversionOptions,
     get_builtin_profiles,
+    resolve_admin_immich_credentials,
     video_already_has_target_suffix,
 )
 from backend.database import Database
@@ -42,12 +44,16 @@ def test_h265_suffix_always_skipped_across_profiles() -> None:
 
 
 def test_smart_video_pre_skip() -> None:
+    # Smart Pre-Skip is enabled by default across profiles
+    default_prof = get_builtin_profiles()[0]
+    assert default_prof.video.skip_if_already_target_codec is True
+
     opts = VideoConversionOptions(
         target_codec="h265",
         max_resolution="1080p",
-        skip_if_already_target_codec=True,
         skip_if_max_bitrate_mbps=10.0,
     )
+    assert opts.skip_if_already_target_codec is True
     compact_1080 = MediaProbe(
         path=Path("a.mp4"),
         size_bytes=5_000_000,
@@ -222,3 +228,28 @@ async def test_load_guard_checks_immich_job_queue(monkeypatch: pytest.MonkeyPatc
     )
     await guard.wait_if_overloaded(cfg, on_state_change=on_change, immich_queue_fn=fake_queue)
     assert events == [True, False]
+
+
+def test_resolve_admin_immich_credentials_priority() -> None:
+    std_user = ImmichUserConfig(id="u1", name="Bob", server_url="http://immich:2283", api_key="k1", is_admin=False)
+    adm_user = ImmichUserConfig(id="u2", name="Alice", server_url="http://immich:2283", api_key="k2", is_admin=True)
+
+    # Standard user alone is skipped when explicitly is_admin=False
+    cfg_std_only = RootConfig(immich_users=[std_user])
+    assert resolve_admin_immich_credentials(cfg_std_only) is None
+
+    # Admin user auto-selected over standard user
+    cfg_with_admin = RootConfig(immich_users=[std_user, adm_user])
+    resolved = resolve_admin_immich_credentials(cfg_with_admin)
+    assert resolved == ("http://immich:2283", "k2", "Admin User (Alice)")
+
+    # Dedicated Load Guard Admin Key overrides all
+    cfg_with_dedicated = RootConfig(
+        immich_users=[std_user, adm_user],
+        load_guard=LoadGuardConfig(immich_admin_url="http://adm:2283", immich_admin_api_key="adm-key"),
+    )
+    assert resolve_admin_immich_credentials(cfg_with_dedicated) == (
+        "http://adm:2283",
+        "adm-key",
+        "Load Guard Admin Key",
+    )

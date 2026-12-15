@@ -69,10 +69,84 @@ const TAB_ORDER: TabId[] = [
   'history',
 ];
 
+const SETTINGS_SUBTABS = [
+  'profiles',
+  'performance',
+  'load_guard',
+  'users',
+  'external',
+  'notifications',
+  'auth',
+] as const;
+
+function parseRoute(pathname: string): { tab: TabId; subTab: string } {
+  const parts = pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  const first = parts[0] as TabId | undefined;
+  const tab: TabId = first && TAB_ORDER.includes(first) ? first : 'dashboard';
+  const sub = parts[1];
+  const subTab =
+    tab === 'settings' && sub && (SETTINGS_SUBTABS as readonly string[]).includes(sub)
+      ? sub
+      : 'profiles';
+  return { tab, subTab };
+}
+
+function buildRoutePath(tab: TabId, subTab: string): string {
+  if (tab === 'settings') {
+    return `/settings/${subTab || 'profiles'}`;
+  }
+  return `/${tab}`;
+}
+
 export default function App() {
+  const initialRoute = parseRoute(window.location.pathname);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
-  const [activeTab, setActiveTab] = useState<TabId>('dashboard');
-  const [settingsSubTab, setSettingsSubTab] = useState<any>('profiles');
+  const [activeTab, setActiveTabState] = useState<TabId>(initialRoute.tab);
+  const [settingsSubTab, setSettingsSubTabState] = useState<any>(initialRoute.subTab);
+
+  const navigate = useCallback(
+    (tab: TabId, subTab?: string) => {
+      const nextSub = subTab ?? settingsSubTab;
+      setActiveTabState(tab);
+      if (subTab !== undefined) {
+        setSettingsSubTabState(subTab);
+      }
+      const nextPath = buildRoutePath(tab, nextSub);
+      if (window.location.pathname !== nextPath) {
+        window.history.pushState(null, '', nextPath);
+      }
+    },
+    [settingsSubTab]
+  );
+
+  const setActiveTab = useCallback(
+    (tab: TabId) => navigate(tab),
+    [navigate]
+  );
+
+  const setSettingsSubTab = useCallback(
+    (subTab: string) => {
+      setSettingsSubTabState(subTab);
+      const nextPath = buildRoutePath('settings', subTab);
+      if (window.location.pathname !== nextPath) {
+        window.history.pushState(null, '', nextPath);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parseRoute(window.location.pathname);
+      setActiveTabState(parsed.tab);
+      setSettingsSubTabState(parsed.subTab);
+    };
+    window.addEventListener('popstate', onPopState);
+    if (window.location.pathname === '/' || window.location.pathname === '') {
+      window.history.replaceState(null, '', buildRoutePath(initialRoute.tab, initialRoute.subTab));
+    }
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
   const [config, setConfig] = useState<RootConfig | null>(null);
   const [profiles, setProfiles] = useState<ConversionProfile[]>([]);
   const [preflight, setPreflight] = useState<any>(null);
@@ -163,7 +237,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [setActiveTab]);
 
   if (!authStatus) {
     return (
@@ -242,10 +316,7 @@ export default function App() {
         authEnabled={authStatus.auth_enabled}
         username={authStatus.username || config.auth?.username || 'ImmichSlim'}
         onToggleDryRun={handleToggleDryRun}
-        onGoTempSettings={() => {
-          setSettingsSubTab('performance');
-          setActiveTab('settings');
-        }}
+        onGoTempSettings={() => navigate('settings', 'performance')}
         onLogout={async () => {
           await api.logout().catch(() => {});
           setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
@@ -258,10 +329,7 @@ export default function App() {
             You are signed in with the default password (<code>ImmichSlim</code>). Change it in Account &amp; Security for better protection.
           </span>
           <button
-            onClick={() => {
-              setSettingsSubTab('auth');
-              setActiveTab('settings');
-            }}
+            onClick={() => navigate('settings', 'auth')}
             className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-semibold"
           >
             Change Password
@@ -359,6 +427,7 @@ export default function App() {
               profiles={profiles}
               tempStats={pipeline.temp || stats?.temp || DEFAULT_TEMP}
               initialSubTab={settingsSubTab}
+              onSubTabChange={(st) => setSettingsSubTab(st)}
               onSaveConfig={async (cfg) => {
                 const res = await api.saveConfig(cfg);
                 setConfig(res.config);

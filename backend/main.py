@@ -32,6 +32,7 @@ from backend.config import (
     RootConfig,
     build_output_filename,
     mask_config,
+    resolve_admin_immich_credentials,
 )
 from backend.database import Database
 from backend.external_source import get_storage_backend, scan_external_candidates
@@ -393,11 +394,32 @@ async def load_status() -> dict[str, Any]:
 @app.post("/api/load/test")
 async def test_load_guard(cfg: LoadGuardConfig) -> dict[str, Any]:
     rt = get_runtime()
-    existing = rt.cfg_mgr.get().load_guard
+    root_cfg = rt.cfg_mgr.get()
+    existing = root_cfg.load_guard
     if cfg.ssh_password.startswith("••••"):
         cfg.ssh_password = existing.ssh_password
+    if cfg.immich_admin_api_key.startswith("••••"):
+        cfg.immich_admin_api_key = existing.immich_admin_api_key
     reading = await rt.load_guard.probe(cfg)
-    return reading.to_dict()
+    out = reading.to_dict()
+
+    if cfg.check_immich_jobs:
+        creds = resolve_admin_immich_credentials(root_cfg, override_lg=cfg)
+        if not creds:
+            out["immich_queue_status"] = "No Admin API key found (configure one below or test an Admin user)"
+        else:
+            url, key, label = creds
+            try:
+                client = ImmichClient(url, key)
+                me = await client.test_connection()
+                if not me.get("is_admin"):
+                    out["immich_queue_status"] = f"{label} is a Standard User (isAdmin=false) — /api/jobs requires an Admin API key"
+                else:
+                    q_count = await client.get_queued_job_count()
+                    out["immich_queue_status"] = f"OK via {label} (Admin verified, {q_count} queued jobs)"
+            except Exception as exc:
+                out["immich_queue_status"] = f"Failed via {label}: {exc}"
+    return out
 
 
 @app.get("/api/load/samples")
@@ -424,7 +446,15 @@ async def test_immich_user(user: ImmichUserConfig) -> dict[str, Any]:
                 break
     client = ImmichClient(user.server_url, user.api_key)
     try:
-        return await client.test_connection()
+        res = await client.test_connection()
+        # Persist detected is_admin status if this user is already saved in config
+        cfg = copy.deepcopy(rt.cfg_mgr.get())
+        for saved_u in cfg.immich_users:
+            if saved_u.id == user.id:
+                saved_u.is_admin = bool(res.get("is_admin", False))
+                rt.cfg_mgr.save(cfg)
+                break
+        return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

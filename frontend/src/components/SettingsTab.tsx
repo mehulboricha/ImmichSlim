@@ -43,6 +43,7 @@ interface SettingsTabProps {
   onCleanTemp: () => Promise<void>;
   onRequireLiveConfirm: (cb: () => void) => void;
   onAuthChanged?: (status: { username: string; is_default_password: boolean }) => void;
+  onSubTabChange?: (subTab: SubTab) => void;
 }
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
@@ -55,6 +56,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onCleanTemp,
   onRequireLiveConfirm,
   onAuthChanged,
+  onSubTabChange,
 }) => {
   const [subTab, setSubTab] = useState<SubTab>(initialSubTab);
   const [currPass, setCurrPass] = useState('');
@@ -189,7 +191,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           return (
             <button
               key={t.id}
-              onClick={() => setSubTab(t.id)}
+              onClick={() => {
+                setSubTab(t.id);
+                onSubTabChange?.(t.id);
+              }}
               className={`px-3 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-2 transition ${
                 subTab === t.id
                   ? 'bg-indigo-600 text-white'
@@ -925,23 +930,74 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               Also monitor Immich Server Job Queue (<code>/api/jobs</code>)
             </label>
             {draft.load_guard.check_immich_jobs && (
-              <div className="flex items-center gap-2">
-                <span className="text-slate-400">Max queued jobs:</span>
-                <input
-                  type="number"
-                  min={1}
-                  value={draft.load_guard.max_immich_queued_jobs}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      load_guard: {
-                        ...draft.load_guard,
-                        max_immich_queued_jobs: Number(e.target.value),
-                      },
-                    })
-                  }
-                  className="input-field w-24"
-                />
+              <div className="w-full space-y-3 pt-2">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="text-slate-400">Max queued jobs:</span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={draft.load_guard.max_immich_queued_jobs}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        load_guard: {
+                          ...draft.load_guard,
+                          max_immich_queued_jobs: Number(e.target.value),
+                        },
+                      })
+                    }
+                    className="input-field w-24"
+                  />
+                  {(() => {
+                    const adminUser = draft.immich_users.find((u) => u.enabled && u.is_admin === true);
+                    const extAdmin = draft.external_sources.find((s) => s.immich_admin_url && s.immich_admin_api_key);
+                    const hasDedicated = Boolean(draft.load_guard.immich_admin_url && draft.load_guard.immich_admin_api_key);
+                    const sourceLabel = hasDedicated
+                      ? 'Using dedicated Load Guard Admin Key'
+                      : adminUser
+                      ? `Auto-detected Admin User: ${adminUser.name}`
+                      : extAdmin
+                      ? `Using External Source Admin Key: ${extAdmin.name}`
+                      : 'No Admin key detected yet — test an Admin user in Immich Users or enter one below';
+                    return (
+                      <span
+                        className={`px-2.5 py-1 rounded-lg text-[11px] ${
+                          hasDedicated || adminUser || extAdmin
+                            ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                        }`}
+                      >
+                        {sourceLabel}
+                      </span>
+                    );
+                  })()}
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <input
+                    type="text"
+                    placeholder="Optional Dedicated Immich Admin URL (e.g. http://YOUR_IMMICH_SERVER:2283)"
+                    value={draft.load_guard.immich_admin_url || ''}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        load_guard: { ...draft.load_guard, immich_admin_url: e.target.value },
+                      })
+                    }
+                    className="input-field"
+                  />
+                  <input
+                    type="password"
+                    placeholder="Optional Dedicated Immich Admin API Key (for /api/jobs)"
+                    value={draft.load_guard.immich_admin_api_key || ''}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        load_guard: { ...draft.load_guard, immich_admin_api_key: e.target.value },
+                      })
+                    }
+                    className="input-field"
+                  />
+                </div>
               </div>
             )}
           </div>
@@ -1004,11 +1060,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             onClick={async () => {
               try {
                 const res = await api.testLoadGuard(draft.load_guard);
-                setTestResult(
-                  res.error
-                    ? `Load probe error: ${res.error}`
-                    : `Load Probe OK -> 1m: ${res.load_1m} | 5m: ${res.load_5m ?? '—'} | Status: ${res.status}`
-                );
+                const loadPart = res.error
+                  ? `Load probe error: ${res.error}`
+                  : `Load Probe OK -> 1m: ${res.load_1m} | 5m: ${res.load_5m ?? '—'} | Status: ${res.status}`;
+                const queuePart = res.immich_queue_status ? ` | Immich Jobs: ${res.immich_queue_status}` : '';
+                setTestResult(`${loadPart}${queuePart}`);
               } catch (e: any) {
                 setTestResult(`Load probe failed: ${e.message}`);
               }
@@ -1045,7 +1101,19 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           {draft.immich_users.map((u, idx) => (
             <div key={u.id} className="glass-card p-4 grid grid-cols-1 md:grid-cols-4 gap-3 items-end text-xs">
               <div>
-                <label className="text-slate-400 block mb-1">Friendly Name</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-slate-400">Friendly Name</label>
+                  {u.is_admin === true && (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-semibold">
+                      Admin
+                    </span>
+                  )}
+                  {u.is_admin === false && (
+                    <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 text-[10px]">
+                      Standard User
+                    </span>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={u.name}
@@ -1088,7 +1156,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   onClick={async () => {
                     try {
                       const res = await api.testImmichUser(u);
-                      setTestResult(`Connected to ${res.email || res.name} (Immich ${res.server_version})`);
+                      const next = [...draft.immich_users];
+                      next[idx] = { ...u, is_admin: Boolean(res.is_admin) };
+                      setDraft({ ...draft, immich_users: next });
+                      setTestResult(
+                        `Connected to ${res.email || res.name} (Immich ${res.server_version}) · Role: ${
+                          res.is_admin ? 'Admin' : 'Standard User'
+                        }`
+                      );
                     } catch (e: any) {
                       setTestResult(`Connection failed for ${u.name}: ${e.message}`);
                     }

@@ -69,6 +69,7 @@ export interface ImmichUserConfig {
   server_url: string;
   api_key: string;
   enabled: boolean;
+  is_admin?: boolean | null;
 }
 
 export interface ExternalSourceConfig {
@@ -104,6 +105,8 @@ export interface LoadGuardConfig {
   poll_interval_sec: number;
   check_immich_jobs: boolean;
   max_immich_queued_jobs: number;
+  immich_admin_url: string;
+  immich_admin_api_key: string;
 }
 
 export interface AuthStatus {

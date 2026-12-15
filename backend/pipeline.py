@@ -19,6 +19,7 @@ from backend.config import (
     ImmichUserConfig,
     RootConfig,
     build_output_filename,
+    resolve_admin_immich_credentials,
 )
 from backend.database import Database
 from backend.external_source import get_storage_backend
@@ -246,13 +247,11 @@ class PipelineManager:
                 await self.log("info", "macOS caffeinate active — preventing system sleep during batch")
 
         async def _immich_queue_count() -> int:
-            for u in cfg.immich_users:
-                if u.enabled and u.api_key:
-                    try:
-                        return await ImmichClient(u.server_url, u.api_key).get_queued_job_count()
-                    except Exception:
-                        continue
-            return 0
+            creds = resolve_admin_immich_credentials(cfg)
+            if not creds:
+                return 0
+            url, key, _label = creds
+            return await ImmichClient(url, key).get_queued_job_count()
 
         async def _load_state_cb(is_paused: bool, reading: LoadReading) -> None:
             self.state.paused_by_load = is_paused

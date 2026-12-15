@@ -74,7 +74,7 @@ class VideoConversionOptions(BaseModel):
     skip_optimized_suffixes: list[str] = Field(
         default_factory=lambda: ["_h265", "_av1", "_h264", "_hevc"]
     )
-    skip_if_already_target_codec: bool = False
+    skip_if_already_target_codec: bool = True
     skip_if_max_bitrate_mbps: float | None = Field(default=None, ge=0.5, le=200.0)
 
 
@@ -231,6 +231,8 @@ class LoadGuardConfig(BaseModel):
     poll_interval_sec: int = Field(default=10, ge=2, le=300)
     check_immich_jobs: bool = False
     max_immich_queued_jobs: int = Field(default=50, ge=1, le=5000)
+    immich_admin_url: str = ""
+    immich_admin_api_key: str = ""
 
 
 class ImmichUserConfig(BaseModel):
@@ -239,6 +241,7 @@ class ImmichUserConfig(BaseModel):
     server_url: str
     api_key: str = ""
     enabled: bool = True
+    is_admin: bool | None = None
 
 
 class ExternalSourceConfig(BaseModel):
@@ -396,6 +399,8 @@ def mask_config(cfg: RootConfig) -> dict[str, Any]:
         data["auth"]["session_secret"] = MASK_PREFIX
     if data["load_guard"]["ssh_password"]:
         data["load_guard"]["ssh_password"] = _mask_secret(data["load_guard"]["ssh_password"])
+    if data["load_guard"].get("immich_admin_api_key"):
+        data["load_guard"]["immich_admin_api_key"] = _mask_secret(data["load_guard"]["immich_admin_api_key"])
     for u in data["immich_users"]:
         if u.get("api_key"):
             u["api_key"] = _mask_secret(u["api_key"])
@@ -420,6 +425,8 @@ def merge_masked_secrets(incoming: RootConfig, existing: RootConfig) -> RootConf
         merged.auth.session_secret = existing.auth.session_secret
     if _is_masked(merged.load_guard.ssh_password):
         merged.load_guard.ssh_password = existing.load_guard.ssh_password
+    if _is_masked(merged.load_guard.immich_admin_api_key):
+        merged.load_guard.immich_admin_api_key = existing.load_guard.immich_admin_api_key
 
     existing_users = {u.id: u for u in existing.immich_users}
     for u in merged.immich_users:
@@ -439,6 +446,30 @@ def merge_masked_secrets(incoming: RootConfig, existing: RootConfig) -> RootConf
         merged.notifications.webhook_url = existing.notifications.webhook_url
 
     return merged
+
+
+def resolve_admin_immich_credentials(
+    cfg: RootConfig,
+    override_lg: LoadGuardConfig | None = None,
+) -> tuple[str, str, str] | None:
+    """Resolve an Immich Admin API (server_url, api_key, source_label) for admin-only endpoints like /api/jobs."""
+    lg = override_lg or cfg.load_guard
+    if lg.immich_admin_url and lg.immich_admin_api_key:
+        return lg.immich_admin_url, lg.immich_admin_api_key, "Load Guard Admin Key"
+
+    for u in cfg.immich_users:
+        if u.enabled and u.api_key and u.is_admin is True:
+            return u.server_url, u.api_key, f"Admin User ({u.name})"
+
+    for ext in cfg.external_sources:
+        if ext.immich_admin_url and ext.immich_admin_api_key:
+            return ext.immich_admin_url, ext.immich_admin_api_key, f"External Source ({ext.name})"
+
+    for u in cfg.immich_users:
+        if u.enabled and u.api_key and u.is_admin is None:
+            return u.server_url, u.api_key, f"Untested User ({u.name})"
+
+    return None
 
 
 class ConfigManager:
