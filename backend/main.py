@@ -4,16 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hmac
 import json
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from backend.auth import (
+    SESSION_COOKIE_NAME,
+    create_session_token,
+    hash_password,
+    verify_password,
+    verify_session_token,
+)
 from backend.config import (
     PROJECT_ROOT,
     ConfigManager,
@@ -110,6 +118,35 @@ app.add_middleware(
 )
 
 
+def _extract_token_from_headers_or_cookie(headers: Any, cookies: dict[str, str]) -> str | None:
+    auth_hdr = headers.get("authorization", "")
+    if auth_hdr.lower().startswith("bearer "):
+        return auth_hdr[7:].strip()
+    return cookies.get(SESSION_COOKIE_NAME)
+
+
+def _is_request_authenticated(request_headers: Any, cookies: dict[str, str]) -> bool:
+    rt = get_runtime()
+    cfg = rt.cfg_mgr.get()
+    if not cfg.auth.enabled:
+        return True
+    token = _extract_token_from_headers_or_cookie(request_headers, cookies)
+    payload = verify_session_token(token, cfg.auth.session_secret)
+    return payload is not None and payload.get("sub") == cfg.auth.username
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next: Any) -> Response:
+    path = request.url.path
+    if request.method == "OPTIONS" or not path.startswith("/api/"):
+        return await call_next(request)
+    if path in ("/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"):
+        return await call_next(request)
+    if not _is_request_authenticated(request.headers, request.cookies):
+        return JSONResponse(status_code=401, content={"detail": "Authentication required"})
+    return await call_next(request)
+
+
 class FilenamePreviewRequest(BaseModel):
     filename: str
     media_type: str = "video"
@@ -157,9 +194,103 @@ class VisualPreviewRequest(BaseModel):
     profile_id: str | None = None
 
 
-@app.get("/api/health")
-def health() -> dict[str, Any]:
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class ChangeCredentialsRequest(BaseModel):
+    current_password: str
+    new_username: str | None = None
+    new_password: str | None = None
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request) -> dict[str, Any]:
     rt = get_runtime()
+    cfg = rt.cfg_mgr.get()
+    authed = _is_request_authenticated(request.headers, request.cookies)
+    return {
+        "auth_enabled": cfg.auth.enabled,
+        "authenticated": authed,
+        "username": cfg.auth.username if authed else "",
+        "is_default_password": cfg.auth.is_default_password if authed else False,
+    }
+
+
+@app.post("/api/auth/login")
+def auth_login(req: LoginRequest, response: Response) -> dict[str, Any]:
+    rt = get_runtime()
+    cfg = rt.cfg_mgr.get()
+    user_ok = hmac.compare_digest(req.username.strip(), cfg.auth.username)
+    pass_ok = verify_password(req.password, cfg.auth.password_hash)
+    if not (user_ok and pass_ok):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    token = create_session_token(
+        cfg.auth.username, cfg.auth.session_secret, ttl_hours=cfg.auth.session_ttl_hours
+    )
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=cfg.auth.session_ttl_hours * 3600,
+        path="/",
+    )
+    return {
+        "ok": True,
+        "username": cfg.auth.username,
+        "is_default_password": cfg.auth.is_default_password,
+    }
+
+
+@app.post("/api/auth/logout")
+def auth_logout(response: Response) -> dict[str, Any]:
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"ok": True}
+
+
+@app.post("/api/auth/change-credentials")
+def auth_change_credentials(req: ChangeCredentialsRequest, response: Response) -> dict[str, Any]:
+    rt = get_runtime()
+    cfg = copy.deepcopy(rt.cfg_mgr.get())
+    if not verify_password(req.current_password, cfg.auth.password_hash):
+        raise HTTPException(status_code=401, detail="Current password is incorrect")
+
+    if req.new_username is not None and req.new_username.strip():
+        cfg.auth.username = req.new_username.strip()
+
+    if req.new_password is not None and req.new_password != "":
+        if len(req.new_password) < 4:
+            raise HTTPException(status_code=400, detail="New password must be at least 4 characters")
+        cfg.auth.password_hash = hash_password(req.new_password)
+        cfg.auth.is_default_password = req.new_password == "ImmichSlim"
+
+    saved = rt.cfg_mgr.save(cfg)
+    token = create_session_token(
+        saved.auth.username, saved.auth.session_secret, ttl_hours=saved.auth.session_ttl_hours
+    )
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=saved.auth.session_ttl_hours * 3600,
+        path="/",
+    )
+    return {
+        "ok": True,
+        "username": saved.auth.username,
+        "is_default_password": saved.auth.is_default_password,
+    }
+
+
+@app.get("/api/health")
+def health(request: Request) -> dict[str, Any]:
+    rt = get_runtime()
+    if not _is_request_authenticated(request.headers, request.cookies):
+        return {"status": "ok"}
     return {
         "status": "ok",
         "temp": rt.temp_mgr.get_stats(),
@@ -672,6 +803,9 @@ def schedule_generate(
 
 @app.websocket("/ws/events")
 async def websocket_events(ws: WebSocket) -> None:
+    if not _is_request_authenticated(ws.headers, ws.cookies):
+        await ws.close(code=4401)
+        return
     await ws.accept()
     rt = get_runtime()
     q = rt.pipeline.subscribe()

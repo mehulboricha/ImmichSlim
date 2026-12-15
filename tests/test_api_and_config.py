@@ -60,6 +60,13 @@ def test_fastapi_core_endpoints(isolated_env: Path) -> None:
         assert r_health.status_code == 200
         assert r_health.json()["status"] == "ok"
 
+        # Protected endpoints require authentication
+        assert client.post("/api/temp/clean").status_code == 401
+
+        # Authenticate with default credentials ImmichSlim / ImmichSlim
+        r_login = client.post("/api/auth/login", json={"username": "ImmichSlim", "password": "ImmichSlim"})
+        assert r_login.status_code == 200
+
         r_prev = client.post(
             "/api/profiles/preview-filename",
             json={"filename": "IMG_1234.mov", "media_type": "video", "profile_id": "immichslim_default"},

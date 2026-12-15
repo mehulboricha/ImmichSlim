@@ -1,10 +1,20 @@
-import type { ConversionProfile, ExternalSourceConfig, ImmichUserConfig, LoadGuardConfig, RootConfig } from '../types';
+import type { AuthStatus, ConversionProfile, ExternalSourceConfig, ImmichUserConfig, LoadGuardConfig, RootConfig } from '../types';
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(cb: () => void) {
+  unauthorizedHandler = cb;
+}
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
     ...options,
   });
+  if (res.status === 401 && !url.startsWith('/api/auth/login')) {
+    unauthorizedHandler?.();
+  }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -19,6 +29,22 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthStatus: () => request<AuthStatus>('/api/auth/status'),
+  login: (username: string, password: string) =>
+    request<{ ok: boolean; username: string; is_default_password: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  changeCredentials: (payload: {
+    current_password: string;
+    new_username?: string;
+    new_password?: string;
+  }) =>
+    request<{ ok: boolean; username: string; is_default_password: boolean }>(
+      '/api/auth/change-credentials',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
   getPreflight: () => request<any>('/api/preflight'),
   getConfig: () => request<{ config: RootConfig; profiles: ConversionProfile[] }>('/api/config'),
   saveConfig: (cfg: RootConfig) =>

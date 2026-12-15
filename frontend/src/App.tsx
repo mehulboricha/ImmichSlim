@@ -1,16 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { api } from './api/client';
+import { api, setUnauthorizedHandler } from './api/client';
 import { DashboardTab } from './components/DashboardTab';
 import { ExternalLibraryTab } from './components/ExternalLibraryTab';
 import { HistoryTab } from './components/HistoryTab';
 import { InternalLibraryTab } from './components/InternalLibraryTab';
 import { LiveStripConfirmModal } from './components/LiveStripConfirmModal';
+import { LoginScreen } from './components/LoginScreen';
 import { MetadataInspectorTab } from './components/MetadataInspectorTab';
 import { ProcessingStudioTab } from './components/ProcessingStudioTab';
 import { SettingsTab } from './components/SettingsTab';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import type {
+  AuthStatus,
   CandidateItem,
   ConversionProfile,
   HistoryRecord,
@@ -68,6 +70,7 @@ const TAB_ORDER: TabId[] = [
 ];
 
 export default function App() {
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>('dashboard');
   const [settingsSubTab, setSettingsSubTab] = useState<any>('profiles');
   const [config, setConfig] = useState<RootConfig | null>(null);
@@ -82,7 +85,18 @@ export default function App() {
   const [visualTarget, setVisualTarget] = useState<{ item: CandidateItem; profileId: string } | null>(null);
   const [liveConfirmAction, setLiveConfirmAction] = useState<(() => void) | null>(null);
 
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    });
+    api
+      .getAuthStatus()
+      .then(setAuthStatus)
+      .catch(() => setAuthStatus({ auth_enabled: true, authenticated: false, username: '', is_default_password: false }));
+  }, []);
+
   const loadAll = useCallback(async () => {
+    if (!authStatus?.authenticated) return;
     try {
       const [cfgRes, preRes, dashRes, histRes, loadRes, jobsRes] = await Promise.all([
         api.getConfig(),
@@ -107,14 +121,15 @@ export default function App() {
     } catch {
       // Backend still starting
     }
-  }, []);
+  }, [authStatus?.authenticated]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
 
-  // Real-time WebSocket stream
+  // Real-time WebSocket stream (only when authenticated)
   useEffect(() => {
+    if (!authStatus?.authenticated) return;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
     ws.onmessage = (evt) => {
@@ -134,7 +149,7 @@ export default function App() {
       }
     };
     return () => ws.close();
-  }, []);
+  }, [authStatus?.authenticated]);
 
   // Keyboard shortcuts 1-7
   useEffect(() => {
@@ -150,10 +165,33 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  if (!config) {
+  if (!authStatus) {
     return (
       <div className="min-h-screen bg-obsidian flex items-center justify-center text-slate-400 text-sm">
         Connecting to ImmichSlim backend...
+      </div>
+    );
+  }
+
+  if (authStatus.auth_enabled && !authStatus.authenticated) {
+    return (
+      <LoginScreen
+        onSuccess={({ username, is_default_password }) =>
+          setAuthStatus({
+            auth_enabled: true,
+            authenticated: true,
+            username,
+            is_default_password,
+          })
+        }
+      />
+    );
+  }
+
+  if (!config) {
+    return (
+      <div className="min-h-screen bg-obsidian flex items-center justify-center text-slate-400 text-sm">
+        Loading configuration...
       </div>
     );
   }
@@ -201,12 +239,35 @@ export default function App() {
         tempStats={pipeline.temp || stats?.temp || DEFAULT_TEMP}
         dryRun={config.app.dry_run}
         pausedByLoad={pipeline.paused_by_load}
+        authEnabled={authStatus.auth_enabled}
+        username={authStatus.username || config.auth?.username || 'ImmichSlim'}
         onToggleDryRun={handleToggleDryRun}
         onGoTempSettings={() => {
           setSettingsSubTab('performance');
           setActiveTab('settings');
         }}
+        onLogout={async () => {
+          await api.logout().catch(() => {});
+          setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+        }}
       />
+
+      {authStatus.auth_enabled && authStatus.is_default_password && (
+        <div className="bg-amber-500/15 border-b border-amber-500/30 px-5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+          <span>
+            You are signed in with the default password (<code>ImmichSlim</code>). Change it in Account &amp; Security for better protection.
+          </span>
+          <button
+            onClick={() => {
+              setSettingsSubTab('auth');
+              setActiveTab('settings');
+            }}
+            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-semibold"
+          >
+            Change Password
+          </button>
+        </div>
+      )}
 
       <div className="flex flex-1">
         <Sidebar
@@ -309,6 +370,11 @@ export default function App() {
                 await loadAll();
               }}
               onRequireLiveConfirm={(cb) => setLiveConfirmAction(() => cb)}
+              onAuthChanged={({ username, is_default_password }) =>
+                setAuthStatus((prev) =>
+                  prev ? { ...prev, username, is_default_password } : prev
+                )
+              }
             />
           )}
 

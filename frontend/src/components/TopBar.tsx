@@ -1,5 +1,5 @@
 import React from 'react';
-import { Activity, Cpu, FolderKanban, ShieldAlert, ShieldCheck, Sparkles, ToggleLeft, ToggleRight } from 'lucide-react';
+import { Activity, Cpu, FolderKanban, LogOut, ShieldAlert, ShieldCheck, Sparkles, ToggleLeft, ToggleRight } from 'lucide-react';
 import type { ConversionProfile, LoadReading, TempStats } from '../types';
 
 interface TopBarProps {
@@ -11,8 +11,11 @@ interface TopBarProps {
   tempStats: TempStats;
   dryRun: boolean;
   pausedByLoad: boolean;
+  authEnabled: boolean;
+  username: string;
   onToggleDryRun: () => void;
   onGoTempSettings: () => void;
+  onLogout: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -24,8 +27,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   tempStats,
   dryRun,
   pausedByLoad,
+  authEnabled,
+  username,
   onToggleDryRun,
   onGoTempSettings,
+  onLogout,
 }) => {
   const loadVal = load.load_1m;
   const loadColor =
@@ -124,6 +130,17 @@ export const TopBar: React.FC<TopBarProps> = ({
           <span>{dryRun ? 'Dry-Run ON' : 'Live Execution'}</span>
           {dryRun ? <ToggleRight className="w-4 h-4" /> : <ToggleLeft className="w-4 h-4" />}
         </button>
+
+        {authEnabled && (
+          <button
+            onClick={onLogout}
+            title={`Signed in as ${username} — Click to sign out`}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-800/80 hover:bg-rose-500/15 hover:text-rose-300 border border-slate-700/80 text-xs text-slate-300 transition"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{username}</span>
+          </button>
+        )}
       </div>
     </header>
   );

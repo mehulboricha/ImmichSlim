@@ -9,6 +9,15 @@ app:
   temp_dir: "./.temp"
   db_path: "./data/immichslim.db"
 
+auth:
+  enabled: true
+  username: "ImmichSlim"
+  # Leave password_hash and session_secret blank to auto-initialize default password "ImmichSlim"
+  password_hash: ""
+  session_secret: ""
+  session_ttl_hours: 168
+  is_default_password: true
+
 performance:
   photo_workers: 4
   video_workers: 2

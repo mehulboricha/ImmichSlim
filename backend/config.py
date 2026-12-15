@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import secrets
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -269,6 +270,15 @@ class NotificationConfig(BaseModel):
     notify_on_error: bool = True
 
 
+class AuthConfig(BaseModel):
+    enabled: bool = True
+    username: str = "ImmichSlim"
+    password_hash: str = ""
+    session_secret: str = ""
+    session_ttl_hours: int = Field(default=168, ge=1, le=8760)
+    is_default_password: bool = True
+
+
 class AppSettings(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8765
@@ -280,6 +290,7 @@ class AppSettings(BaseModel):
 
 class RootConfig(BaseModel):
     app: AppSettings = Field(default_factory=AppSettings)
+    auth: AuthConfig = Field(default_factory=AuthConfig)
     performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
     load_guard: LoadGuardConfig = Field(default_factory=LoadGuardConfig)
     immich_users: list[ImmichUserConfig] = Field(default_factory=list)
@@ -379,6 +390,10 @@ def get_video_max_height(video_opts: VideoConversionOptions) -> int | None:
 def mask_config(cfg: RootConfig) -> dict[str, Any]:
     """Return a JSON-serializable dict of config with all secrets masked."""
     data = cfg.model_dump()
+    if data.get("auth", {}).get("password_hash"):
+        data["auth"]["password_hash"] = MASK_PREFIX
+    if data.get("auth", {}).get("session_secret"):
+        data["auth"]["session_secret"] = MASK_PREFIX
     if data["load_guard"]["ssh_password"]:
         data["load_guard"]["ssh_password"] = _mask_secret(data["load_guard"]["ssh_password"])
     for u in data["immich_users"]:
@@ -399,6 +414,10 @@ def mask_config(cfg: RootConfig) -> dict[str, Any]:
 def merge_masked_secrets(incoming: RootConfig, existing: RootConfig) -> RootConfig:
     """Restore real secrets from existing config if incoming fields carry mask tokens."""
     merged = copy.deepcopy(incoming)
+    if _is_masked(merged.auth.password_hash) or not merged.auth.password_hash:
+        merged.auth.password_hash = existing.auth.password_hash
+    if _is_masked(merged.auth.session_secret) or not merged.auth.session_secret:
+        merged.auth.session_secret = existing.auth.session_secret
     if _is_masked(merged.load_guard.ssh_password):
         merged.load_guard.ssh_password = existing.load_guard.ssh_password
 
@@ -430,14 +449,33 @@ class ConfigManager:
         self.config_path = Path(env_path) if env_path else (config_path or DEFAULT_CONFIG_PATH)
         self._config: RootConfig | None = None
 
+    def _ensure_auth_defaults(self, cfg: RootConfig) -> bool:
+        from backend.auth import hash_password
+
+        changed = False
+        if not cfg.auth.username:
+            cfg.auth.username = "ImmichSlim"
+            changed = True
+        if not cfg.auth.password_hash:
+            cfg.auth.password_hash = hash_password("ImmichSlim")
+            cfg.auth.is_default_password = True
+            changed = True
+        if not cfg.auth.session_secret:
+            cfg.auth.session_secret = secrets.token_urlsafe(32)
+            changed = True
+        return changed
+
     def load(self) -> RootConfig:
         if not self.config_path.exists():
             cfg = RootConfig()
+            self._ensure_auth_defaults(cfg)
             self.save(cfg)
             self._config = cfg
             return cfg
         raw = yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {}
         cfg = RootConfig.model_validate(raw)
+        if self._ensure_auth_defaults(cfg):
+            self.save(cfg)
         self._config = cfg
         return cfg
 

@@ -106,6 +106,13 @@ export interface LoadGuardConfig {
   max_immich_queued_jobs: number;
 }
 
+export interface AuthStatus {
+  auth_enabled: boolean;
+  authenticated: boolean;
+  username: string;
+  is_default_password: boolean;
+}
+
 export interface RootConfig {
   app: {
     host: string;
@@ -114,6 +121,14 @@ export interface RootConfig {
     active_profile_id: string;
     temp_dir: string;
     db_path: string;
+  };
+  auth: {
+    enabled: boolean;
+    username: string;
+    password_hash: string;
+    session_secret: string;
+    session_ttl_hours: number;
+    is_default_password: boolean;
   };
   performance: {
     photo_workers: number;

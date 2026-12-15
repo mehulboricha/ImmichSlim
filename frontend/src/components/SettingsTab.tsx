@@ -8,6 +8,7 @@ import {
   Cpu,
   FolderKanban,
   HardDrive,
+  Lock,
   Plus,
   Save,
   Sliders,
@@ -23,7 +24,14 @@ import type {
   TempStats,
 } from '../types';
 
-type SubTab = 'profiles' | 'performance' | 'load_guard' | 'users' | 'external' | 'notifications';
+type SubTab =
+  | 'profiles'
+  | 'performance'
+  | 'load_guard'
+  | 'users'
+  | 'external'
+  | 'notifications'
+  | 'auth';
 
 interface SettingsTabProps {
   config: RootConfig;
@@ -34,6 +42,7 @@ interface SettingsTabProps {
   onProfilesChanged: () => Promise<void>;
   onCleanTemp: () => Promise<void>;
   onRequireLiveConfirm: (cb: () => void) => void;
+  onAuthChanged?: (status: { username: string; is_default_password: boolean }) => void;
 }
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
@@ -45,8 +54,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onProfilesChanged,
   onCleanTemp,
   onRequireLiveConfirm,
+  onAuthChanged,
 }) => {
   const [subTab, setSubTab] = useState<SubTab>(initialSubTab);
+  const [currPass, setCurrPass] = useState('');
+  const [newUsername, setNewUsername] = useState(config.auth?.username || 'ImmichSlim');
+  const [newPass, setNewPass] = useState('');
+  const [confirmPass, setConfirmPass] = useState('');
+  const [authMsg, setAuthMsg] = useState('');
+
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
   const [draft, setDraft] = useState<RootConfig>(structuredClone(config));
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
@@ -143,6 +162,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     { id: 'users', label: 'Immich Users', icon: Users },
     { id: 'external', label: 'Samba / External', icon: HardDrive },
     { id: 'notifications', label: 'Webhooks & Schedule', icon: Bell },
+    { id: 'auth', label: 'Account & Security', icon: Lock },
   ];
 
   return (
@@ -1393,6 +1413,118 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </pre>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* 7. ACCOUNT & SECURITY */}
+      {subTab === 'auth' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+          <div className="glass-card p-5 space-y-4">
+            <h3 className="text-sm font-semibold text-white">Authentication Policy</h3>
+            <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.auth.enabled}
+                onChange={(e) =>
+                  setDraft({ ...draft, auth: { ...draft.auth, enabled: e.target.checked } })
+                }
+              />
+              Require sign-in for Web GUI &amp; REST/WebSocket APIs
+            </label>
+            <div>
+              <label className="text-slate-400 block mb-1">Session Lifetime (Hours)</label>
+              <input
+                type="number"
+                min={1}
+                max={8760}
+                value={draft.auth.session_ttl_hours}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    auth: { ...draft.auth, session_ttl_hours: Number(e.target.value) },
+                  })
+                }
+                className="input-field w-40"
+              />
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Passwords are stored as salted PBKDF2-HMAC-SHA256 hashes in <code>./data/config.yaml</code>. Sessions use HttpOnly HMAC-SHA256 cookies.
+            </p>
+          </div>
+
+          <div className="glass-card p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-white">Update Username &amp; Password</h3>
+            <div>
+              <label className="text-slate-400 block mb-1">Current Password</label>
+              <input
+                type="password"
+                value={currPass}
+                onChange={(e) => setCurrPass(e.target.value)}
+                className="input-field"
+                placeholder="Enter current password"
+              />
+            </div>
+            <div>
+              <label className="text-slate-400 block mb-1">Username</label>
+              <input
+                type="text"
+                value={newUsername}
+                onChange={(e) => setNewUsername(e.target.value)}
+                className="input-field"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-slate-400 block mb-1">New Password (optional)</label>
+                <input
+                  type="password"
+                  value={newPass}
+                  onChange={(e) => setNewPass(e.target.value)}
+                  className="input-field"
+                  placeholder="Leave blank to keep"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400 block mb-1">Confirm New Password</label>
+                <input
+                  type="password"
+                  value={confirmPass}
+                  onChange={(e) => setConfirmPass(e.target.value)}
+                  className="input-field"
+                />
+              </div>
+            </div>
+            {authMsg && <div className="text-emerald-300">{authMsg}</div>}
+            <button
+              onClick={async () => {
+                setAuthMsg('');
+                if (newPass && newPass !== confirmPass) {
+                  setAuthMsg('Error: New password and confirmation do not match');
+                  return;
+                }
+                try {
+                  const res = await api.changeCredentials({
+                    current_password: currPass,
+                    new_username: newUsername,
+                    new_password: newPass || undefined,
+                  });
+                  setCurrPass('');
+                  setNewPass('');
+                  setConfirmPass('');
+                  setAuthMsg(`Updated credentials for "${res.username}"`);
+                  onAuthChanged?.({
+                    username: res.username,
+                    is_default_password: res.is_default_password,
+                  });
+                } catch (err: any) {
+                  setAuthMsg(`Error: ${err.message}`);
+                }
+              }}
+              className="btn-primary"
+            >
+              <Save className="w-3.5 h-3.5" /> Update Credentials
+            </button>
           </div>
         </div>
       )}

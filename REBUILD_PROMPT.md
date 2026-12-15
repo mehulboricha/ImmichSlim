@@ -28,6 +28,7 @@ ImmichSlim/
 │   └── workflows/ci.yml              # ruff, pytest, and frontend npm run build
 ├── backend/
 │   ├── __init__.py
+│   ├── auth.py                       # PBKDF2-HMAC-SHA256 password hashing & HMAC-SHA256 HttpOnly session tokens
 │   ├── cli.py                        # CLI entry point (--mode, --profile, --dry-run, --strip-live-only, preflight)
 │   ├── config.py                     # Pydantic config schemas, 4 built-in + custom profiles, filename builders, secret masking
 │   ├── database.py                   # SQLite ./data/immichslim.db (WAL mode): jobs, asset_history, load_samples, resume checks, CSV/JSON export
@@ -57,7 +58,8 @@ ImmichSlim/
 │           ├── MetadataInspectorTab.tsx
 │           ├── SettingsTab.tsx
 │           ├── HistoryTab.tsx
-│           └── LiveStripConfirmModal.tsx
+│           ├── LiveStripConfirmModal.tsx
+│           └── LoginScreen.tsx       # Built-in authentication screen (default ImmichSlim / ImmichSlim)
 ├── scripts/
 │   ├── setup.sh                      # Installs Homebrew deps (ffmpeg, exiftool, node, python), creates .venv (uv or venv), builds frontend
 │   └── start.sh                      # Auto-runs setup if needed, launches uvicorn on 127.0.0.1:8765, opens browser
@@ -75,7 +77,8 @@ ImmichSlim/
 │   ├── test_load_guard.py
 │   ├── test_api_and_config.py
 │   ├── test_v110_features.py
-│   └── test_data_safety_guardrails.py
+│   ├── test_data_safety_guardrails.py
+│   └── test_auth.py
 ├── .gitignore, LICENSE (MIT), README.md, CONTRIBUTING.md, CHANGELOG.md, config.example.yaml, pyproject.toml, requirements.txt
 └── REBUILD_PROMPT.md
 ```
@@ -162,7 +165,15 @@ ImmichSlim/
 
 ---
 
-## 7. Verification Requirements
+## 7. Authentication & Security (`backend/auth.py`)
+
+- Default credentials: username `ImmichSlim`, password `ImmichSlim` (auto-hashed via PBKDF2-HMAC-SHA256 with random 16-byte salt on first `ConfigManager.load()`, stored in `./data/config.yaml`, with `session_secret` auto-generated).
+- All `/api/*` routes (except `/api/health`, `/api/auth/status`, `/api/auth/login`, `/api/auth/logout`) and `/ws/events` WebSocket require an active `immichslim_session` HttpOnly cookie or `Authorization: Bearer` token when `auth.enabled` is `True`.
+- `POST /api/auth/change-credentials` rotates username/password, clears `is_default_password`, and refreshes the session cookie. `password_hash` and `session_secret` are always masked in `GET /api/config`.
+
+---
+
+## 8. Verification Requirements
 
 Before finalizing any change or rebuild:
 1. Run `.venv/bin/ruff check backend tests` — 0 errors.
