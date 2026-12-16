@@ -128,6 +128,23 @@ class Database:
                 );
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS external_hash_cache (
+                    source_id TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    mtime REAL NOT NULL,
+                    sha1_hex TEXT NOT NULL DEFAULT '',
+                    dhash_hex TEXT NOT NULL DEFAULT '',
+                    duration_sec REAL,
+                    width INTEGER NOT NULL DEFAULT 0,
+                    height INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (source_id, rel_path)
+                );
+                """
+            )
             # Safe forward migrations for existing DBs
             for stmt in (
                 "ALTER TABLE jobs ADD COLUMN undone INTEGER NOT NULL DEFAULT 0",
@@ -545,6 +562,76 @@ class Database:
                     size_bytes = excluded.size_bytes,
                     mtime = excluded.mtime,
                     duration_sec = excluded.duration_sec,
+                    updated_at = excluded.updated_at
+                """,
+                payload,
+            )
+            self._conn.commit()
+
+    def get_cached_file_hashes(self, source_id: str) -> dict[str, dict[str, Any]]:
+        """Load cached (size_bytes, mtime, sha1_hex, dhash_hex, duration_sec, width, height) for external dedup."""
+        if not source_id:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT rel_path, size_bytes, mtime, sha1_hex, dhash_hex, duration_sec, width, height
+                FROM external_hash_cache WHERE source_id = ?
+                """,
+                (source_id,),
+            ).fetchall()
+        return {
+            r["rel_path"]: {
+                "size_bytes": int(r["size_bytes"]),
+                "mtime": float(r["mtime"]),
+                "sha1_hex": r["sha1_hex"] or "",
+                "dhash_hex": r["dhash_hex"] or "",
+                "duration_sec": float(r["duration_sec"]) if r["duration_sec"] is not None else None,
+                "width": int(r["width"] or 0),
+                "height": int(r["height"] or 0),
+            }
+            for r in rows
+        }
+
+    def upsert_file_hashes(
+        self,
+        source_id: str,
+        entries: list[dict[str, Any]],
+    ) -> None:
+        """Batch-store file hashes / dHashes keyed by (source_id, rel_path)."""
+        if not source_id or not entries:
+            return
+        now_iso = _utc_now_iso()
+        payload = [
+            (
+                source_id,
+                str(e["rel_path"]),
+                int(e["size_bytes"]),
+                float(e["mtime"]),
+                str(e.get("sha1_hex") or ""),
+                str(e.get("dhash_hex") or ""),
+                float(e["duration_sec"]) if e.get("duration_sec") is not None else None,
+                int(e.get("width") or 0),
+                int(e.get("height") or 0),
+                now_iso,
+            )
+            for e in entries
+        ]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO external_hash_cache (
+                    source_id, rel_path, size_bytes, mtime, sha1_hex, dhash_hex,
+                    duration_sec, width, height, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_id, rel_path) DO UPDATE SET
+                    size_bytes = excluded.size_bytes,
+                    mtime = excluded.mtime,
+                    sha1_hex = CASE WHEN excluded.sha1_hex != '' THEN excluded.sha1_hex ELSE external_hash_cache.sha1_hex END,
+                    dhash_hex = CASE WHEN excluded.dhash_hex != '' THEN excluded.dhash_hex ELSE external_hash_cache.dhash_hex END,
+                    duration_sec = COALESCE(excluded.duration_sec, external_hash_cache.duration_sec),
+                    width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE external_hash_cache.width END,
+                    height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE external_hash_cache.height END,
                     updated_at = excluded.updated_at
                 """,
                 payload,

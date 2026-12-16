@@ -113,7 +113,28 @@ export const api = {
     profile_id?: string;
     include_previously_skipped?: boolean;
   }) => request<any>('/api/external/scan/start', { method: 'POST', body: JSON.stringify(payload) }),
-  cancelScan: (mode: 'internal' | 'external') =>
+  startDuplicateScan: (payload: {
+    source_keys: string[];
+    match_mode: 'exact' | 'smart';
+    scope: 'all' | 'same_source' | 'cross_source';
+    include_immich_external: boolean;
+  }) => request<any>('/api/duplicates/scan/start', { method: 'POST', body: JSON.stringify(payload) }),
+  trashDuplicates: (payload: {
+    selections: any[];
+    groups?: any[];
+    rescue_metadata?: boolean;
+    allow_delete_all?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      job_id: string;
+      trashed_count: number;
+      rescued_count: number;
+      freed_bytes: number;
+      trashed_uids: string[];
+      errors: any[];
+    }>('/api/duplicates/trash', { method: 'POST', body: JSON.stringify(payload) }),
+  cancelScan: (mode: 'internal' | 'external' | 'duplicates') =>
     request<any>(`/api/scan/cancel/${mode}`, { method: 'POST' }),
   scanInternal: (params: Record<string, string | number>) => {
     const qs = new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString();

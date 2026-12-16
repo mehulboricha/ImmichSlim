@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api, setUnauthorizedHandler } from './api/client';
 import { DashboardTab } from './components/DashboardTab';
+import { DuplicateFinderTab } from './components/DuplicateFinderTab';
 import { ExternalLibraryTab } from './components/ExternalLibraryTab';
 import { ExternalTrashTab } from './components/ExternalTrashTab';
 import { HistoryTab } from './components/HistoryTab';
@@ -26,7 +27,7 @@ import type {
   TempStats,
 } from './types';
 
-const makeDefaultScanState = (mode: 'internal' | 'external'): ScanState => ({
+const makeDefaultScanState = (mode: 'internal' | 'external' | 'duplicates'): ScanState => ({
   mode,
   status: 'idle',
   running: false,
@@ -89,6 +90,7 @@ const TAB_ORDER: TabId[] = [
   'internal_trash',
   'external',
   'external_trash',
+  'duplicates',
   'studio',
   'inspector',
   'settings',
@@ -101,6 +103,7 @@ const TAB_LABELS: Record<TabId, string> = {
   internal_trash: 'Internal Trash',
   external: 'External Library',
   external_trash: 'External Trash',
+  duplicates: 'Duplicates',
   studio: 'Processing Studio',
   inspector: 'Inspector',
   settings: 'Settings',
@@ -206,9 +209,14 @@ export default function App() {
   const [logs, setLogs] = useState<{ ts: string; level: string; message: string }[]>([]);
   const [loadSamples, setLoadSamples] = useState<any[]>([]);
   const [jobs, setJobs] = useState<any[]>([]);
-  const [scanStates, setScanStates] = useState<{ internal: ScanState; external: ScanState }>({
+  const [scanStates, setScanStates] = useState<{
+    internal: ScanState;
+    external: ScanState;
+    duplicates: ScanState;
+  }>({
     internal: makeDefaultScanState('internal'),
     external: makeDefaultScanState('external'),
+    duplicates: makeDefaultScanState('duplicates'),
   });
   const [internalInstance, setInternalInstance] = useState('all');
   const [internalUser, setInternalUser] = useState('all');
@@ -254,7 +262,12 @@ export default function App() {
       setJobs(jobsRes || []);
       setLoadSamples(loadRes.samples || []);
       if (scanRes?.internal && scanRes?.external) {
-        setScanStates(scanRes);
+        setScanStates((prev) => ({
+          ...prev,
+          internal: scanRes.internal,
+          external: scanRes.external,
+          duplicates: scanRes.duplicates || prev.duplicates,
+        }));
       }
       setPipeline((p) => ({
         ...p,
@@ -288,7 +301,12 @@ export default function App() {
           }
         } else if (msg.type === 'scan_state') {
           if (msg.data?.internal && msg.data?.external) {
-            setScanStates(msg.data);
+            setScanStates((prev) => ({
+              ...prev,
+              internal: msg.data.internal,
+              external: msg.data.external,
+              duplicates: msg.data.duplicates || prev.duplicates,
+            }));
           }
         } else if (msg.type === 'log') {
           setLogs((prev) => [...prev.slice(-300), msg.data]);
@@ -426,6 +444,7 @@ export default function App() {
           pipelineRunning={pipeline.running}
           internalScanRunning={scanStates.internal.running}
           externalScanRunning={scanStates.external.running}
+          duplicateScanRunning={scanStates.duplicates.running}
         />
 
         <main className="flex-1 p-5 md:p-7 overflow-y-auto max-w-[1600px] w-full mx-auto">
@@ -542,6 +561,28 @@ export default function App() {
             <ExternalTrashTab
               sources={config.external_sources}
               instances={config.immich_instances || []}
+            />
+          )}
+
+          {activeTab === 'duplicates' && (
+            <DuplicateFinderTab
+              instances={config.immich_instances || []}
+              externalSources={config.external_sources}
+              scanState={scanStates.duplicates}
+              onStartScan={async (opts) => {
+                const res = await api.startDuplicateScan(opts);
+                if (res?.scan) {
+                  setScanStates((prev) => ({ ...prev, duplicates: res.scan }));
+                }
+              }}
+              onCancelScan={async () => {
+                const res = await api.cancelScan('duplicates');
+                if (res?.scans) setScanStates((prev) => ({ ...prev, ...res.scans }));
+              }}
+              onTrashComplete={() => {
+                api.getDashboardStats().then(setStats).catch(() => {});
+                api.getHistory({ limit: '300' }).then(setHistory).catch(() => {});
+              }}
             />
           )}
 

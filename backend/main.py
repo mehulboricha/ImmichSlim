@@ -8,13 +8,14 @@ import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend.auth import (
     SESSION_COOKIE_NAME,
@@ -280,6 +281,20 @@ class ExternalTrashDuplicatesRequest(BaseModel):
 
 class NotificationTestRequest(BaseModel):
     webhook_url: str = ""
+
+
+class DuplicateScanStartRequest(BaseModel):
+    source_keys: list[str] = Field(default_factory=list)
+    match_mode: str = "exact"  # exact | smart
+    scope: str = "all"  # all | same_source | cross_source
+    include_immich_external: bool = False
+
+
+class DuplicateTrashRequest(BaseModel):
+    selections: list[dict[str, Any]]
+    groups: list[dict[str, Any]] | None = None
+    rescue_metadata: bool = True
+    allow_delete_all: bool = False
 
 
 class VisualPreviewRequest(BaseModel):
@@ -623,8 +638,8 @@ def scan_status() -> dict[str, Any]:
 
 @app.post("/api/scan/cancel/{mode}")
 async def cancel_scan(mode: str) -> dict[str, Any]:
-    if mode not in ("internal", "external"):
-        raise HTTPException(status_code=400, detail="Scan mode must be internal or external")
+    if mode not in ("internal", "external", "duplicates"):
+        raise HTTPException(status_code=400, detail="Scan mode must be internal, external, or duplicates")
     cancelled = await get_runtime().scan_mgr.cancel(mode)
     return {"ok": True, "cancelled": cancelled, "scans": get_runtime().scan_mgr.get_all_states()}
 
@@ -946,6 +961,112 @@ def stop_job() -> dict[str, Any]:
 @app.get("/api/power/status")
 def power_status() -> dict[str, Any]:
     return get_battery_status()
+
+
+@app.get("/api/external/thumbnail")
+async def external_thumbnail(source_id: str, rel_path: str) -> Response:
+    """Serve a compact JPEG preview thumbnail for an external image/video without leaving scratch files."""
+    import io
+    import subprocess
+
+    from PIL import Image, ImageOps
+
+    from backend.config import PHOTO_EXTENSIONS, VIDEO_EXTENSIONS
+    from backend.external_source import VolumeBackend
+
+    rt = get_runtime()
+    src = next((s for s in rt.cfg_mgr.get().external_sources if s.id == source_id), None)
+    if not src:
+        raise HTTPException(status_code=404, detail="External source not found")
+
+    ext = Path(rel_path).suffix.lower()
+    if ext not in PHOTO_EXTENSIONS and ext not in VIDEO_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Unsupported preview format")
+
+    loop = asyncio.get_running_loop()
+    backend = get_storage_backend(src)
+
+    def _render_sync() -> bytes:
+        with rt.temp_mgr.asset_scope(f"thumb_{source_id[:8]}") as work_dir:
+            if isinstance(backend, VolumeBackend):
+                src_file = backend._resolve_rel(rel_path)
+            else:
+                src_file = work_dir / Path(rel_path).name
+                backend.copy_to_temp(rel_path, src_file)
+
+            if ext in PHOTO_EXTENSIONS:
+                with Image.open(src_file) as im:
+                    im = ImageOps.exif_transpose(im).convert("RGB")
+                    im.thumbnail((360, 360), Image.Resampling.LANCZOS)
+                    buf = io.BytesIO()
+                    im.save(buf, format="JPEG", quality=80)
+                    return buf.getvalue()
+
+            out_jpg = work_dir / "frame.jpg"
+            proc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-ss",
+                    "0",
+                    "-i",
+                    str(src_file),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=360:-1",
+                    "-q:v",
+                    "5",
+                    str(out_jpg),
+                ],
+                capture_output=True,
+                timeout=20,
+            )
+            if proc.returncode != 0 or not out_jpg.exists():
+                raise RuntimeError("Video frame preview unavailable")
+            return out_jpg.read_bytes()
+
+    try:
+        jpeg_bytes = await loop.run_in_executor(None, _render_sync)
+        return Response(content=jpeg_bytes, media_type="image/jpeg")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/duplicates/scan/start")
+async def start_duplicate_scan(req: DuplicateScanStartRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    started, state = await rt.scan_mgr.start_duplicates(
+        rt.cfg_mgr.get(),
+        rt.temp_mgr.temp_dir,
+        source_keys=req.source_keys,
+        match_mode=req.match_mode if req.match_mode in ("exact", "smart") else "exact",
+        scope=req.scope if req.scope in ("all", "same_source", "cross_source") else "all",
+        include_immich_external=req.include_immich_external,
+    )
+    return {"ok": True, "started": started, "scan": state.to_dict()}
+
+
+@app.post("/api/duplicates/trash")
+async def trash_duplicates(req: DuplicateTrashRequest) -> dict[str, Any]:
+    from backend.duplicates import trash_duplicate_selections
+
+    rt = get_runtime()
+    groups_arg = req.groups if req.groups is not None else rt.scan_mgr.states["duplicates"].candidates
+    try:
+        res = await trash_duplicate_selections(
+            rt.cfg_mgr.get(),
+            rt.db,
+            req.selections,
+            groups=groups_arg,
+            rescue_metadata=req.rescue_metadata,
+            allow_delete_all=req.allow_delete_all,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if res.get("trashed_uids"):
+        await rt.scan_mgr.remove_duplicate_uids(res["trashed_uids"])
+    return res
 
 
 @app.get("/api/external/trash")

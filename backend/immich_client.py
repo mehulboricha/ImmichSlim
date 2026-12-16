@@ -126,6 +126,44 @@ class ImmichClient:
                     break
         return assets
 
+    async def search_all_assets_for_dedup(
+        self,
+        include_external: bool = False,
+        page_size: int = 250,
+        max_pages: int = 400,
+    ) -> list[dict[str, Any]]:
+        """Paginate POST /api/search/metadata across large libraries for duplicate detection."""
+        assets: list[dict[str, Any]] = []
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            for page in range(1, max_pages + 1):
+                payload: dict[str, Any] = {
+                    "isTrashed": False,
+                    "withExif": True,
+                    "page": page,
+                    "size": page_size,
+                }
+                if not include_external:
+                    payload["isExternal"] = False
+                resp = await client.post(
+                    f"{self.api_url}/search/metadata",
+                    headers=self._headers(),
+                    json=payload,
+                )
+                resp.raise_for_status()
+                body = resp.json()
+                items = body.get("assets", {}).get("items", [])
+                if not items:
+                    break
+                for a in items:
+                    if a.get("isTrashed") or a.get("isOffline"):
+                        continue
+                    if not include_external and not is_internal_asset(a):
+                        continue
+                    assets.append(a)
+                if not body.get("assets", {}).get("nextPage"):
+                    break
+        return assets
+
     async def get_asset(self, asset_id: str) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(f"{self.api_url}/assets/{asset_id}", headers=self._headers())

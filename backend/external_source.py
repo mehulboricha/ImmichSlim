@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import posixpath
@@ -47,6 +48,7 @@ class StorageBackend(Protocol):
     def copy_to_temp(self, rel_path: str, local_dst: Path) -> None: ...
     def write_from_temp(self, local_src: Path, rel_path: str) -> None: ...
     def exists(self, rel_path: str) -> bool: ...
+    def compute_sha1(self, rel_path: str) -> str: ...
     def move_to_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str: ...
     def restore_from_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str: ...
     def list_mirror_trash(self, trash_folder: str = "_ImmichSlim_Trash") -> list[dict[str, Any]]: ...
@@ -139,6 +141,17 @@ class VolumeBackend:
     def copy_to_temp(self, rel_path: str, local_dst: Path) -> None:
         src = self._resolve_rel(rel_path)
         shutil.copy2(src, local_dst)
+
+    def compute_sha1(self, rel_path: str) -> str:
+        src = self._resolve_rel(rel_path)
+        h = hashlib.sha1()
+        with src.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 256)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
 
     def write_from_temp(self, local_src: Path, rel_path: str) -> None:
         dst = self._resolve_rel(rel_path)
@@ -534,6 +547,21 @@ class SmbBackend:
                 shutil.copyfileobj(src_f, dst_f, length=1024 * 256)
 
         self._with_smb_retry(_op)
+
+    def compute_sha1(self, rel_path: str) -> str:
+        unc = self._unc(rel_path)
+
+        def _op(smbclient: Any, cache: dict[str, Any] | None) -> str:
+            h = hashlib.sha1()
+            with smbclient.open_file(unc, mode="rb", connection_cache=cache) as src_f:
+                while True:
+                    chunk = src_f.read(1024 * 256)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            return h.hexdigest()
+
+        return str(self._with_smb_retry(_op))
 
     def write_from_temp(self, local_src: Path, rel_path: str) -> None:
         parent = posixpath.dirname(rel_path)

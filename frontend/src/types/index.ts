@@ -4,6 +4,7 @@ export type TabId =
   | 'internal_trash'
   | 'external'
   | 'external_trash'
+  | 'duplicates'
   | 'studio'
   | 'inspector'
   | 'settings'
@@ -328,8 +329,54 @@ export interface HistoryRecord {
   created_at: string;
 }
 
+export interface DuplicateItem {
+  uid: string;
+  source_key: string;
+  source_kind: 'internal' | 'external';
+  source_label: string;
+  instance_id?: string;
+  instance_name?: string;
+  user_id?: string;
+  user_name?: string;
+  source_id?: string;
+  source_name?: string;
+  item_id: string;
+  filename: string;
+  path: string;
+  media_type: 'photo' | 'video';
+  ext: string;
+  size_bytes: number;
+  width: number;
+  height: number;
+  duration_sec?: number | null;
+  created_at: string;
+  sha1_hex: string;
+  is_favorite: boolean;
+  is_archived: boolean;
+  is_hdr: boolean;
+  is_live_photo: boolean;
+  is_optimized: boolean;
+  thumbnail_url: string;
+}
+
+export interface DuplicateGroup {
+  group_id: string;
+  media_type: 'photo' | 'video';
+  match_type: 'exact' | 'smart';
+  similarity: number;
+  match_reason: string;
+  copy_count: number;
+  has_same_source_dup: boolean;
+  has_cross_source_dup: boolean;
+  source_summary: { source_key: string; source_label: string; count: number }[];
+  recommended_keep_uid: string;
+  total_bytes: number;
+  reclaimable_bytes: number;
+  items: DuplicateItem[];
+}
+
 export interface ScanState {
-  mode: 'internal' | 'external';
+  mode: 'internal' | 'external' | 'duplicates';
   status: 'idle' | 'running' | 'completed' | 'cancelled' | 'failed';
   running: boolean;
   scan_id: string;
@@ -342,7 +389,7 @@ export interface ScanState {
   current_instance_id?: string;
   current_instance_name?: string;
   message: string;
-  candidates: CandidateItem[];
+  candidates: any[];
   count: number;
   total_bytes: number;
   live_mov_reclaimable_bytes: number;
@@ -351,4 +398,5 @@ export interface ScanState {
   duplicate_count?: number;
   skipped_history_count?: number;
   errors: any[];
+  extra?: Record<string, any>;
 }

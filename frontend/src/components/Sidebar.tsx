@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Activity,
   Cloud,
+  Copy,
   FileSearch,
   FolderOpen,
   History,
@@ -17,6 +18,7 @@ interface SidebarProps {
   pipelineRunning: boolean;
   internalScanRunning?: boolean;
   externalScanRunning?: boolean;
+  duplicateScanRunning?: boolean;
 }
 
 interface NavChild {
@@ -45,6 +47,7 @@ const NAV_ITEMS: NavItem[] = [
     icon: FolderOpen,
     children: [{ id: 'external_trash', label: 'Trash' }],
   },
+  { id: 'duplicates', label: 'Duplicate Finder', icon: Copy },
   { id: 'studio', label: 'Processing Studio', icon: Activity },
   { id: 'inspector', label: 'Metadata Inspector', icon: FileSearch },
   { id: 'settings', label: 'Settings', icon: Settings },
@@ -57,6 +60,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pipelineRunning,
   internalScanRunning = false,
   externalScanRunning = false,
+  duplicateScanRunning = false,
 }) => {
   return (
     <aside className="w-60 shrink-0 border-r border-slate-800/80 bg-[#0b101b] p-3 flex flex-col justify-between hidden lg:flex">
@@ -66,7 +70,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           const active = activeTab === item.id;
           const scanActive =
             (item.id === 'internal' && internalScanRunning) ||
-            (item.id === 'external' && externalScanRunning);
+            (item.id === 'external' && externalScanRunning) ||
+            (item.id === 'duplicates' && duplicateScanRunning);
 
           return (
             <div key={item.id} className="space-y-1">

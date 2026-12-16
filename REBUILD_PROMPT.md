@@ -31,7 +31,8 @@ ImmichSlim/
 │   ├── auth.py                       # PBKDF2-HMAC-SHA256 password hashing & HMAC-SHA256 HttpOnly session tokens
 │   ├── cli.py                        # CLI entry point (--mode, --profile, --dry-run, --strip-live-only, preflight)
 │   ├── config.py                     # Pydantic config schemas, 4 built-in + custom profiles, filename builders, secret masking
-│   ├── database.py                   # SQLite ./data/immichslim.db (WAL mode): jobs, asset_history, load_samples, resume checks, CSV/JSON export
+│   ├── database.py                   # SQLite ./data/immichslim.db (WAL mode): jobs, asset_history, load_samples, external_probe_cache, external_hash_cache, resume/skip checks, CSV/JSON export
+│   ├── duplicates.py                 # Multi-Source Duplicate Finder (Exact SHA-1 + Smart dHash/duration match across N copies, album/favorite rescue, safe trashing)
 │   ├── external_source.py            # Mode 2: VolumeBackend + SmbBackend (smbprotocol), exclusions, double-verified Live Photo check, _ImmichSlim_Trash
 │   ├── immich_client.py              # Mode 1: Async httpx Immich REST client, strict isExternal=false filter, API-safe Live Photo unlink+trash, album/metadata transfer, restore trash, library scan
 │   ├── load_guard.py                 # HTTP (/load) & SSH (/proc/loadavg) Server Load Guard, threshold 8.00, poll interval 10s, pause/resume wait loop
@@ -57,6 +58,7 @@ ImmichSlim/
 │           ├── InternalTrashTab.tsx  # Dedicated Immich Trash viewer, restore, permanent delete, and empty actions
 │           ├── ExternalLibraryTab.tsx
 │           ├── ExternalTrashTab.tsx  # Dedicated _ImmichSlim_Trash viewer, restore, selective delete, and purge/empty actions
+│           ├── DuplicateFinderTab.tsx # Multi-source Duplicate Finder (Internal users + External SMB/Volume, N-copy groups, Smart Keep presets, safe trashing)
 │           ├── ProcessingStudioTab.tsx
 │           ├── MetadataInspectorTab.tsx
 │           ├── SettingsTab.tsx
@@ -190,7 +192,12 @@ ImmichSlim/
 - Default credentials: username `ImmichSlim`, password `ImmichSlim` (auto-hashed via PBKDF2-HMAC-SHA256 with random 16-byte salt on first `ConfigManager.load()`, stored in `./data/config.yaml`, with `session_secret` auto-generated).
 - All `/api/*` routes (except `/api/health`, `/api/auth/status`, `/api/auth/login`, `/api/auth/logout`) and `/ws/events` WebSocket require an active `immichslim_session` HttpOnly cookie or `Authorization: Bearer` token when `auth.enabled` is `True`.
 - `POST /api/auth/change-credentials` rotates username/password, clears `is_default_password`, and refreshes the session cookie. `password_hash` and `session_secret` are always masked in `GET /api/config`.
-- Frontend uses clean History API per-page URLs (`/dashboard`, `/internal`, `/internal/trash`, `/external`, `/external/trash`, `/studio`, `/inspector`, `/settings/<subtab>`, `/history`) paired with FastAPI SPA fallback so browser refresh and Back/Forward navigation preserve the active view.
+- Frontend uses clean History API per-page URLs (`/dashboard`, `/internal`, `/internal/trash`, `/external`, `/external/trash`, `/duplicates`, `/studio`, `/inspector`, `/settings/<subtab>`, `/history`) paired with FastAPI SPA fallback so browser refresh and Back/Forward navigation preserve the active view.
+
+### Multi-Source Duplicate Finder (`/duplicates`, `backend/duplicates.py`)
+- Compare any combination of enabled Immich Users (across instances) and External SMB / Mounted Volume sources (as well as within the same user/share) for `N >= 2` duplicates per group (2x, 3x, 4x, etc.).
+- Two matching modes: **Exact Match** (uses Immich SHA-1 `checksum` + size-bucketed SMB/Volume `compute_sha1` cached in SQLite `external_hash_cache`) and **Smart Visual / Re-encode Match** (Pillow 64-bit `dHash` on images/thumbnails + video stem/duration matching via Union-Find).
+- Scope filters (`All`, `Same-Source`, `Cross-Source`), one-click Smart Keep presets (`Keep Highest Quality`, `Keep Smallest`, `Same-Source Extras Only`, `Keep in Preferred Source`), last-surviving-copy safety guardrail (`allow_delete_all=False` by default), optional Album/Favorite rescue onto same-user surviving assets, and zero-data-loss deletion into **Immich Trash** / **`_ImmichSlim_Trash`** (`/api/duplicates/scan/start`, `/api/duplicates/trash`, `/api/external/thumbnail`).
 
 ---
 

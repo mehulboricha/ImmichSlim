@@ -61,8 +61,13 @@ class ScanState:
     duplicate_count: int = 0
     skipped_history_count: int = 0
     errors: list[dict[str, str]] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
 
     def recompute_totals(self) -> None:
+        if self.mode == "duplicates":
+            self.count = len(self.candidates)
+            self.total_bytes = sum(int(g.get("reclaimable_bytes", 0)) for g in self.candidates)
+            return
         self.count = len(self.candidates)
         self.total_bytes = sum(int(c.get("size_bytes", 0)) for c in self.candidates)
         if self.mode == "internal":
@@ -100,11 +105,12 @@ class ScanState:
             "duplicate_count": self.duplicate_count,
             "skipped_history_count": self.skipped_history_count,
             "errors": self.errors,
+            "extra": self.extra,
         }
 
 
 class ScanManager:
-    """Coordinates long-running Internal & External scans asynchronously on the backend."""
+    """Coordinates long-running Internal, External, and Duplicate scans asynchronously on the backend."""
 
     def __init__(
         self,
@@ -116,6 +122,7 @@ class ScanManager:
         self.states: dict[str, ScanState] = {
             "internal": ScanState(mode="internal"),
             "external": ScanState(mode="external"),
+            "duplicates": ScanState(mode="duplicates"),
         }
         self._tasks: dict[str, asyncio.Task[None]] = {}
 
@@ -191,6 +198,7 @@ class ScanManager:
         return {
             "internal": self.states["internal"].to_dict(),
             "external": self.states["external"].to_dict(),
+            "duplicates": self.states["duplicates"].to_dict(),
         }
 
     async def _emit(self) -> None:
@@ -450,6 +458,139 @@ class ScanManager:
 
         self._tasks["external"] = asyncio.create_task(_runner())
         return True, state
+
+    async def start_duplicates(
+        self, cfg: RootConfig, temp_dir: Path, **kwargs: Any
+    ) -> tuple[bool, ScanState]:
+        existing_task = self._tasks.get("duplicates")
+        if existing_task and not existing_task.done():
+            return False, self.states["duplicates"]
+
+        state = ScanState(
+            mode="duplicates",
+            status="running",
+            scan_id=f"dup-{uuid.uuid4().hex[:8]}",
+            started_at=datetime.now(timezone.utc).isoformat(),
+            params={k: v for k, v in kwargs.items() if v is not None},
+            message="Starting background duplicate scan across selected sources...",
+        )
+        self.states["duplicates"] = state
+        await self._emit()
+
+        async def _progress(info: dict[str, Any]) -> None:
+            state.total_targets = int(info.get("total_targets", state.total_targets))
+            state.completed_targets = int(info.get("completed_targets", state.completed_targets))
+            state.current_target = str(info.get("current_target", ""))
+            state.current_instance_id = str(info.get("current_instance_id", ""))
+            state.current_instance_name = str(info.get("current_instance_name", ""))
+            state.message = str(info.get("message", state.message))
+            await self._emit()
+
+        async def _runner() -> None:
+            from backend.duplicates import scan_duplicates
+
+            try:
+                assert self.db is not None
+                res = await scan_duplicates(
+                    cfg,
+                    self.db,
+                    temp_dir,
+                    source_keys=kwargs.get("source_keys"),
+                    match_mode=kwargs.get("match_mode", "exact"),
+                    scope=kwargs.get("scope", "all"),
+                    include_immich_external=bool(kwargs.get("include_immich_external", False)),
+                    progress_cb=_progress,
+                )
+                state.candidates = res["groups"]
+                state.errors = res["errors"]
+                state.extra = {
+                    "group_count": res["group_count"],
+                    "total_duplicate_files": res["total_duplicate_files"],
+                    "total_reclaimable_bytes": res["total_reclaimable_bytes"],
+                    "scanned_items": res["scanned_items"],
+                    "same_source_groups": res["same_source_groups"],
+                    "cross_source_groups": res["cross_source_groups"],
+                }
+                state.recompute_totals()
+                state.current_target = ""
+                state.current_instance_id = ""
+                state.current_instance_name = ""
+                state.status = "completed"
+                state.finished_at = datetime.now(timezone.utc).isoformat()
+                state.message = (
+                    f"Found {res['group_count']} duplicate group(s) "
+                    f"({res['total_duplicate_files']} files across {res['scanned_items']} scanned)"
+                )
+                await self._emit()
+            except asyncio.CancelledError:
+                state.status = "cancelled"
+                state.finished_at = datetime.now(timezone.utc).isoformat()
+                state.current_target = ""
+                state.message = "Duplicate scan cancelled"
+                await self._emit()
+            except Exception as exc:
+                state.status = "failed"
+                state.finished_at = datetime.now(timezone.utc).isoformat()
+                state.current_target = ""
+                state.errors.append({"source": "Duplicates", "error": str(exc)})
+                state.message = f"Duplicate scan failed: {exc}"
+                await self._emit()
+
+        self._tasks["duplicates"] = asyncio.create_task(_runner())
+        return True, state
+
+    async def remove_duplicate_uids(self, uids: list[str]) -> None:
+        if not uids:
+            return
+        uid_set = set(uids)
+        st = self.states["duplicates"]
+        new_groups: list[dict[str, Any]] = []
+        same_src = 0
+        cross_src = 0
+        for g in st.candidates:
+            rem = [it for it in (g.get("items") or []) if it.get("uid") not in uid_set]
+            if len(rem) < 2:
+                continue
+            counts: dict[str, int] = {}
+            labels: dict[str, str] = {}
+            for it in rem:
+                sk = it["source_key"]
+                counts[sk] = counts.get(sk, 0) + 1
+                labels[sk] = it["source_label"]
+            has_same = any(c >= 2 for c in counts.values())
+            has_cross = len(counts) >= 2
+            if has_same:
+                same_src += 1
+            if has_cross:
+                cross_src += 1
+            keep_sz = int(rem[0].get("size_bytes") or 0)
+            tot_sz = sum(int(it.get("size_bytes") or 0) for it in rem)
+            g = {
+                **g,
+                "items": rem,
+                "copy_count": len(rem),
+                "has_same_source_dup": has_same,
+                "has_cross_source_dup": has_cross,
+                "source_summary": [
+                    {"source_key": sk, "source_label": labels[sk], "count": cnt}
+                    for sk, cnt in counts.items()
+                ],
+                "recommended_keep_uid": rem[0]["uid"],
+                "total_bytes": tot_sz,
+                "reclaimable_bytes": max(0, tot_sz - keep_sz),
+            }
+            new_groups.append(g)
+        st.candidates = new_groups
+        st.recompute_totals()
+        st.extra = {
+            **(st.extra or {}),
+            "group_count": len(new_groups),
+            "total_duplicate_files": sum(g["copy_count"] for g in new_groups),
+            "total_reclaimable_bytes": sum(g["reclaimable_bytes"] for g in new_groups),
+            "same_source_groups": same_src,
+            "cross_source_groups": cross_src,
+        }
+        await self._emit()
 
     async def cancel(self, mode: str) -> bool:
         task = self._tasks.get(mode)
