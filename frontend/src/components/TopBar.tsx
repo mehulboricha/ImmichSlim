@@ -48,9 +48,6 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div>
           <div className="flex items-center gap-2">
             <span className="font-bold tracking-tight text-white text-base">ImmichSlim</span>
-            <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-              v1.0
-            </span>
           </div>
           <p className="text-[11px] text-slate-400">Multi-User Immich Media Optimizer &amp; Archiver</p>
         </div>
