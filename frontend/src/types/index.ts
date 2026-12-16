@@ -219,6 +219,24 @@ export interface WorkerState {
   instance_id?: string;
   instance_name?: string;
   load_threshold?: number;
+  outcome?: 'success' | 'skipped' | 'failed' | '';
+  reason?: string;
+  bytes_saved?: number;
+}
+
+export interface BatchOutcomeItem {
+  filename: string;
+  original_path: string;
+  new_path: string;
+  action_type: string;
+  user_or_share: string;
+  original_size: number;
+  new_size: number;
+  bytes_saved: number;
+  status: 'success' | 'skipped' | 'failed';
+  reason: string;
+  codec?: string;
+  encoding_fps?: number;
 }
 
 export interface PipelineState {
@@ -236,6 +254,7 @@ export interface PipelineState {
   failed: number;
   bytes_saved: number;
   workers: WorkerState[];
+  outcomes?: BatchOutcomeItem[];
   temp?: TempStats;
   load?: LoadReading;
   mac_load?: MacLoadReading;

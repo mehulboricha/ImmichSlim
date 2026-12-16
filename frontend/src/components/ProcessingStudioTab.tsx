@@ -1,19 +1,18 @@
 import React, { useState } from 'react';
-import { Activity, ChevronDown, ChevronUp, Pause, Play, Square } from 'lucide-react';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Pause,
+  Play,
+  SkipForward,
+  Square,
+} from 'lucide-react';
 import { api, formatBytes } from '../api/client';
-import type { PipelineState } from '../types';
-
-const STAGES = [
-  'Load Check',
-  'Download',
-  'Probe',
-  'Encode / Strip Live MOV',
-  'Metadata',
-  'Verify',
-  'Upload/Write',
-  'Safe Trash',
-  'Temp Cleanup',
-];
+import type { BatchOutcomeItem, PipelineState } from '../types';
 
 interface ProcessingStudioTabProps {
   pipeline: PipelineState;
@@ -28,7 +27,8 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
   loadSamples,
   loadThreshold,
 }) => {
-  const [logsExpanded, setLogsExpanded] = useState(true);
+  const [logsExpanded, setLogsExpanded] = useState(false);
+  const [outcomeFilter, setOutcomeFilter] = useState<'all' | 'success' | 'skipped' | 'failed'>('all');
 
   const pctTotal =
     pipeline.total > 0 ? Math.min(100, Math.round((pipeline.processed / pipeline.total) * 100)) : 0;
@@ -41,7 +41,20 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
     (l) => l.enabled && activeInstIds.includes(l.instance_id)
   );
 
-  // Build SVG sparkline points for live server load
+  // Use live outcomes during batch, or persisted report.items after completion
+  const outcomes: BatchOutcomeItem[] =
+    (pipeline.outcomes && pipeline.outcomes.length > 0
+      ? pipeline.outcomes
+      : (pipeline.report?.items as BatchOutcomeItem[]) || []);
+
+  const successCount = outcomes.filter((o) => o.status === 'success').length;
+  const skippedCount = outcomes.filter((o) => o.status === 'skipped').length;
+  const failedCount = outcomes.filter((o) => o.status === 'failed').length;
+  const filteredOutcomes = outcomes.filter(
+    (o) => outcomeFilter === 'all' || o.status === outcomeFilter
+  );
+
+  // Build SVG sparkline points for server load
   const maxY = Math.max(loadThreshold + 2, ...loadSamples.map((s) => s.load_1m || 0), 10);
   const sparkPoints = loadSamples
     .map((s, idx) => {
@@ -52,15 +65,26 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
     .join(' ');
   const threshY = 80 - Math.min(76, (loadThreshold / maxY) * 76);
 
+  const batchStatusLabel = pipeline.paused_by_load
+    ? 'Paused — Waiting for Server Load'
+    : pipeline.paused_by_user
+    ? 'Paused by User'
+    : pipeline.running
+    ? 'Running'
+    : pipeline.total > 0 && pipeline.processed >= pipeline.total
+    ? 'Completed'
+    : 'Idle';
+
   return (
     <div className="space-y-5">
+      {/* Page Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-white flex items-center gap-2">
-            <Activity className="w-5 h-5 text-indigo-400" /> Live Processing Studio
+            <Activity className="w-5 h-5 text-indigo-400" /> Processing Studio
           </h1>
           <p className="text-xs text-slate-400">
-            Parallel worker telemetry, 9-stage pipeline stepper, and Server Load Guard sparkline
+            Live progress, per-file conversion outcomes, and server load protection
           </p>
         </div>
 
@@ -84,7 +108,7 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
         </div>
       </div>
 
-      {/* Batch Summary Bar */}
+      {/* Overall Batch Progress Card */}
       <div className="glass-card p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -96,20 +120,24 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
                   ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                   : pipeline.running
                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                  : batchStatusLabel === 'Completed'
+                  ? 'bg-indigo-500/20 text-indigo-200 border border-indigo-500/40'
                   : 'bg-slate-800 text-slate-400'
               }`}
             >
-              {pipeline.paused_by_load
-                ? 'Paused — Waiting for Server Load'
-                : pipeline.paused_by_user
-                ? 'Paused by User'
-                : pipeline.running
-                ? 'Running'
-                : 'Idle'}
+              {batchStatusLabel}
             </span>
-            <span className="text-slate-300">
-              Job: <strong>{pipeline.job_id || '—'}</strong> · Mode: <strong>{pipeline.mode || '—'}</strong>
-            </span>
+            {pipeline.job_id && (
+              <span className="text-slate-300">
+                Job: <strong className="font-mono text-slate-200">{pipeline.job_id}</strong> · Mode:{' '}
+                <strong className="capitalize">{pipeline.mode || '—'}</strong>
+                {pipeline.dry_run ? (
+                  <span className="ml-2 px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px]">
+                    Dry-Run
+                  </span>
+                ) : null}
+              </span>
+            )}
             {pipeline.running &&
               activeInstanceLoads.map((il) => (
                 <span
@@ -128,14 +156,16 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
                 </span>
               ))}
           </div>
-          <div className="text-slate-300 space-x-3">
+          <div className="text-slate-300 flex flex-wrap items-center gap-3">
             <span>
-              {pipeline.processed} / {pipeline.total} ({pctTotal}%)
+              <strong>{pipeline.processed}</strong> / {pipeline.total} ({pctTotal}%)
             </span>
-            <span className="text-emerald-400">OK: {pipeline.succeeded}</span>
-            <span className="text-amber-400">Skip: {pipeline.skipped}</span>
-            <span className="text-rose-400">Fail: {pipeline.failed}</span>
-            <span className="text-cyan-400">Saved: {formatBytes(pipeline.bytes_saved)}</span>
+            <span className="text-emerald-400 font-medium">Converted: {pipeline.succeeded}</span>
+            <span className="text-amber-400 font-medium">Skipped: {pipeline.skipped}</span>
+            <span className="text-rose-400 font-medium">Failed: {pipeline.failed}</span>
+            <span className="text-cyan-400 font-semibold">
+              {pipeline.dry_run ? 'Est. Savings' : 'Saved'}: {formatBytes(pipeline.bytes_saved)}
+            </span>
           </div>
         </div>
         <div className="h-2.5 rounded-full bg-slate-800 overflow-hidden">
@@ -146,104 +176,91 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
         </div>
       </div>
 
-      {/* Rich Dry-Run / Post-Batch Impact Report Card */}
-      {!pipeline.running && pipeline.report && pipeline.report.job_id && (
-        <div className="glass-card p-5 border-indigo-500/30 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-white">
-              {pipeline.report.dry_run ? 'Pre-Flight Dry-Run Simulation Report' : 'Batch Execution Report'}
-            </h3>
-            <span className="text-xs text-emerald-300 font-semibold">
-              Est. Reclaim: {formatBytes(pipeline.report.estimated_saved_bytes || 0)} · Est. Runtime: ~
-              {pipeline.report.estimated_runtime_minutes ?? 0} min (at {pipeline.report.historical_avg_fps ?? 60} fps)
-            </span>
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2 text-xs">
-            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
-              <div className="text-slate-400">Photos</div>
-              <strong className="text-base text-white">{pipeline.report.photos ?? 0}</strong>
-            </div>
-            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
-              <div className="text-slate-400">SDR Videos</div>
-              <strong className="text-base text-white">{pipeline.report.sdr_videos ?? 0}</strong>
-            </div>
-            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
-              <div className="text-slate-400">10-bit HDR Videos</div>
-              <strong className="text-base text-cyan-300">{pipeline.report.hdr_videos ?? 0}</strong>
-            </div>
-            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
-              <div className="text-slate-400">iOS Live Strips</div>
-              <strong className="text-base text-amber-300">{pipeline.report.ios_live_photos ?? 0}</strong>
-            </div>
-            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
-              <div className="text-slate-400">Android Motion</div>
-              <strong className="text-base text-emerald-300">{pipeline.report.android_motion_photos ?? 0}</strong>
-            </div>
-            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
-              <div className="text-slate-400">Skipped / Failed</div>
-              <strong className="text-base text-slate-200">
-                {pipeline.report.skipped ?? 0} / {pipeline.report.failed ?? 0}
-              </strong>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Parallel Worker Cards + Live Server Load Sparkline */}
+      {/* Category Summary & Server Load Sparkline */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="lg:col-span-2 glass-card p-5 space-y-3">
-          <h3 className="text-sm font-semibold text-white">Active Parallel Workers</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-white">
+              {pipeline.workers.length > 0 ? 'Worker Status' : 'Parallel Workers'}
+            </h3>
+            {!pipeline.running && pipeline.report && pipeline.report.job_id && (
+              <span className="text-xs text-emerald-300 font-semibold">
+                {pipeline.report.dry_run
+                  ? `Est. Reclaim: ${formatBytes(pipeline.report.estimated_saved_bytes || 0)} · Est. Runtime: ~${
+                      pipeline.report.estimated_runtime_minutes ?? 0
+                    } min`
+                  : `Space Saved: ${formatBytes(pipeline.report.estimated_saved_bytes || pipeline.bytes_saved || 0)}`}
+              </span>
+            )}
+          </div>
+
           {pipeline.workers.length === 0 ? (
             <p className="text-xs text-slate-500 py-8 text-center">
-              No active workers. Start a Dry-Run or Optimization batch from Internal or External Library.
+              No active workers. Select files in Internal Library or External Library to start a batch.
             </p>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {pipeline.workers.map((w) => (
-                <div key={w.worker_id} className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-semibold text-indigo-300 truncate">
-                      {w.worker_id}
-                      {w.instance_name ? ` · ${w.instance_name}` : ''}
-                    </span>
-                    <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] shrink-0">
-                      {w.stage}
-                    </span>
+              {pipeline.workers.map((w) => {
+                const isSuccess = w.outcome === 'success';
+                const isSkipped = w.outcome === 'skipped';
+                const isFailed = w.outcome === 'failed';
+                const barColor = isFailed
+                  ? 'bg-rose-500'
+                  : isSkipped
+                  ? 'bg-amber-500'
+                  : isSuccess
+                  ? 'bg-emerald-500'
+                  : 'bg-indigo-500';
+                const badgeCls = isFailed
+                  ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                  : isSkipped
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                  : isSuccess
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                  : 'bg-slate-800 text-slate-300';
+
+                return (
+                  <div key={w.worker_id} className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-indigo-300 truncate">
+                        {w.worker_id}
+                        {w.instance_name ? ` · ${w.instance_name}` : ''}
+                      </span>
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-medium shrink-0 ${badgeCls}`}>
+                        {w.stage}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-200 truncate" title={w.asset_name}>
+                      {w.asset_name}
+                    </p>
+                    <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-200 ${barColor}`}
+                        style={{ width: `${w.progress_pct}%` }}
+                      />
+                    </div>
+                    <div className="flex justify-between items-center gap-2 text-[11px] text-slate-400">
+                      <span>{w.progress_pct.toFixed(0)}%</span>
+                      <span className="truncate text-right" title={w.reason || w.media_type}>
+                        {w.reason
+                          ? w.reason
+                          : w.fps > 0
+                          ? `${w.fps.toFixed(1)} fps`
+                          : w.media_type}
+                      </span>
+                    </div>
                   </div>
-                  <p className="text-xs text-slate-200 truncate">{w.asset_name}</p>
-                  <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                    <div
-                      className="h-full bg-indigo-500 transition-all duration-200"
-                      style={{ width: `${w.progress_pct}%` }}
-                    />
-                  </div>
-                  <div className="flex justify-between text-[11px] text-slate-400">
-                    <span>{w.progress_pct.toFixed(0)}%</span>
-                    <span>{w.fps > 0 ? `${w.fps.toFixed(1)} fps` : w.media_type}</span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
-
-          {/* 9-Stage Stepper Legend */}
-          <div className="pt-3 border-t border-slate-800/80 flex flex-wrap gap-1.5">
-            {STAGES.map((st, idx) => (
-              <span
-                key={st}
-                className="text-[10px] px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-400"
-              >
-                {idx + 1}. {st}
-              </span>
-            ))}
-          </div>
         </div>
 
-        {/* Live Server Load Sparkline */}
+        {/* Server Load Sparkline */}
         <div className="glass-card p-5 space-y-3">
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-white">Server Load Sparkline</h3>
-            <span className="text-[11px] text-rose-300">Threshold: {loadThreshold.toFixed(1)}</span>
+            <h3 className="text-sm font-semibold text-white">Server Load History</h3>
+            <span className="text-[11px] text-rose-300">Pause Limit: {loadThreshold.toFixed(1)}</span>
           </div>
           <div className="bg-slate-950/70 rounded-xl border border-slate-800 p-3">
             <svg viewBox="0 0 400 84" className="w-full h-24 overflow-visible">
@@ -276,37 +293,126 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
         </div>
       </div>
 
-      {/* Collapsible Live Logs */}
+      {/* Clear File-by-File Outcomes (Converted / Skipped + Why / Failed) */}
+      {outcomes.length > 0 && (
+        <div className="glass-card p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">File Outcomes</h3>
+              <p className="text-[11px] text-slate-400">
+                Exact per-file status and reason why each item was converted, skipped, or failed
+              </p>
+            </div>
+            <div className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-xl border border-slate-800 text-xs">
+              {[
+                { id: 'all', label: `All (${outcomes.length})` },
+                { id: 'success', label: `Converted (${successCount})` },
+                { id: 'skipped', label: `Skipped (${skippedCount})` },
+                { id: 'failed', label: `Failed (${failedCount})` },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  onClick={() => setOutcomeFilter(tab.id as any)}
+                  className={`px-2.5 py-1 rounded-lg font-medium transition ${
+                    outcomeFilter === tab.id
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="divide-y divide-slate-800/70 max-h-80 overflow-y-auto text-xs">
+            {filteredOutcomes.length === 0 ? (
+              <p className="py-6 text-center text-slate-500">No items in this category.</p>
+            ) : (
+              filteredOutcomes.map((o, idx) => (
+                <div
+                  key={`${o.original_path}-${idx}`}
+                  className="py-2.5 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    {o.status === 'success' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : o.status === 'skipped' ? (
+                      <SkipForward className="w-4 h-4 text-amber-400 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap font-mono text-[11px] text-slate-200">
+                        <span className="truncate max-w-xs">{o.filename || o.original_path}</span>
+                        {o.status === 'success' && o.new_path && o.new_path !== o.original_path && (
+                          <>
+                            <ArrowRight className="w-3 h-3 text-slate-500 shrink-0" />
+                            <span className="text-emerald-300 truncate max-w-xs">
+                              {o.new_path.split('/').pop()}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        {o.user_or_share ? `${o.user_or_share} · ` : ''}
+                        {o.original_size > 0 ? formatBytes(o.original_size) : ''}
+                        {o.status === 'success' && o.new_size > 0 ? ` → ${formatBytes(o.new_size)}` : ''}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {o.status === 'success' ? (
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-medium">
+                        Saved {formatBytes(o.bytes_saved)}
+                      </span>
+                    ) : o.status === 'skipped' ? (
+                      <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-200 max-w-md truncate" title={o.reason}>
+                        {o.reason || 'Skipped'}
+                      </span>
+                    ) : (
+                      <span className="px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-200 max-w-md truncate" title={o.reason}>
+                        {o.reason || 'Failed'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Collapsible Live Event Logs */}
       <div className="glass-card overflow-hidden">
         <button
           onClick={() => setLogsExpanded(!logsExpanded)}
-          className="w-full px-5 py-3 flex items-center justify-between text-sm font-semibold text-white hover:bg-slate-800/30"
+          className="w-full px-5 py-3 flex items-center justify-between text-xs font-semibold text-slate-300 hover:bg-slate-800/40"
         >
-          <span>Live Execution Logs ({logs.length})</span>
+          <span>Live Pipeline Logs ({logs.length})</span>
           {logsExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
         </button>
         {logsExpanded && (
-          <div className="max-h-72 overflow-y-auto px-5 pb-4 font-mono text-[11px] space-y-1 border-t border-slate-800/80 pt-3">
+          <div className="p-4 pt-0 max-h-60 overflow-y-auto font-mono text-[11px] space-y-1 bg-slate-950/60 border-t border-slate-800/80">
             {logs.length === 0 ? (
-              <div className="text-slate-500">Waiting for logs...</div>
+              <p className="text-slate-500 py-4 text-center">No logs yet.</p>
             ) : (
-              logs
-                .slice()
-                .reverse()
-                .map((l, idx) => (
-                  <div
-                    key={idx}
-                    className={
-                      l.level === 'error'
-                        ? 'text-rose-300'
-                        : l.level === 'warn'
-                        ? 'text-amber-300'
-                        : 'text-slate-300'
-                    }
-                  >
-                    <span className="text-slate-500">[{l.ts?.slice(11, 19)}]</span> {l.message}
-                  </div>
-                ))
+              logs.slice(-150).map((l, i) => (
+                <div
+                  key={i}
+                  className={
+                    l.level === 'error'
+                      ? 'text-rose-300'
+                      : l.level === 'warn'
+                      ? 'text-amber-300'
+                      : 'text-slate-300'
+                  }
+                >
+                  <span className="text-slate-500 mr-2">{l.ts.slice(11, 19)}</span>
+                  {l.message}
+                </div>
+              ))
             )}
           </div>
         )}

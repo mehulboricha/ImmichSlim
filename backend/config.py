@@ -212,7 +212,7 @@ def get_builtin_profiles() -> list[ConversionProfile]:
 class PerformanceConfig(BaseModel):
     photo_workers: int = Field(default=4, ge=1, le=16)
     video_workers: int = Field(default=2, ge=1, le=8)
-    min_savings_percent: float = Field(default=10.0, ge=0.0, le=95.0)
+    min_savings_percent: float = Field(default=0.0, ge=0.0, le=95.0)
     global_age_days: int = Field(default=365, ge=0, le=36500)
     prevent_mac_sleep: bool = True
     pause_on_low_battery: bool = False

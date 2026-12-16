@@ -509,9 +509,26 @@ class Database:
         est_orig_bytes = 0
         est_saved_bytes = 0
 
+        report_items: list[dict[str, Any]] = []
         for r in rows:
             st = r["status"]
             at = r["action_type"]
+            report_items.append(
+                {
+                    "filename": Path(r["original_path"]).name if r["original_path"] else "",
+                    "original_path": r["original_path"] or "",
+                    "new_path": r["new_path"] or "",
+                    "action_type": at or "",
+                    "user_or_share": r["user_or_share"] or "",
+                    "original_size": int(r["original_size"] or 0),
+                    "new_size": int(r["new_size"] or 0),
+                    "bytes_saved": int(r["bytes_saved"] or 0),
+                    "status": st,
+                    "reason": r["error_log"] or "",
+                    "codec": r["codec"] or "",
+                    "encoding_fps": float(r["encoding_fps"] or 0.0),
+                }
+            )
             if st == "skipped":
                 skipped += 1
                 continue
@@ -552,4 +569,5 @@ class Database:
             "estimated_saved_gb": round(est_saved_bytes / (1024**3), 2),
             "historical_avg_fps": round(avg_fps, 1),
             "estimated_runtime_minutes": round(est_seconds / 60.0, 1),
+            "items": report_items,
         }

@@ -65,6 +65,9 @@ class WorkerState:
     instance_id: str = ""
     instance_name: str = ""
     load_threshold: float = 8.0
+    outcome: str = ""  # success | skipped | failed
+    reason: str = ""
+    bytes_saved: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +81,9 @@ class WorkerState:
             "instance_id": self.instance_id,
             "instance_name": self.instance_name,
             "load_threshold": self.load_threshold,
+            "outcome": self.outcome,
+            "reason": self.reason,
+            "bytes_saved": self.bytes_saved,
         }
 
 
@@ -97,6 +103,7 @@ class PipelineState:
     failed: int = 0
     bytes_saved: int = 0
     workers: dict[str, WorkerState] = field(default_factory=dict)
+    outcomes: list[dict[str, Any]] = field(default_factory=list)
     report: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -115,6 +122,7 @@ class PipelineState:
             "failed": self.failed,
             "bytes_saved": self.bytes_saved,
             "workers": [w.to_dict() for w in self.workers.values()],
+            "outcomes": self.outcomes[-500:],
             "report": self.report,
         }
 
@@ -179,6 +187,45 @@ class PipelineManager:
     def stop(self) -> None:
         self._stop_event.set()
         self._resume_event.set()
+
+    def _mark_worker_outcome(
+        self,
+        worker: WorkerState,
+        *,
+        status: str,
+        filename: str,
+        action_type: str,
+        original_path: str,
+        new_path: str = "",
+        original_size: int = 0,
+        new_size: int = 0,
+        bytes_saved: int = 0,
+        reason: str = "",
+        user_or_share: str = "",
+        codec: str = "",
+        encoding_fps: float = 0.0,
+    ) -> None:
+        worker.outcome = status
+        worker.reason = reason
+        worker.bytes_saved = bytes_saved
+        if status in ("success", "skipped"):
+            worker.progress_pct = 100.0
+        self.state.outcomes.append(
+            {
+                "filename": filename or Path(original_path).name,
+                "original_path": original_path,
+                "new_path": new_path,
+                "action_type": action_type,
+                "user_or_share": user_or_share,
+                "original_size": original_size,
+                "new_size": new_size,
+                "bytes_saved": bytes_saved,
+                "status": status,
+                "reason": reason,
+                "codec": codec,
+                "encoding_fps": encoding_fps,
+            }
+        )
 
     async def _wait_if_paused(self, worker: WorkerState) -> bool:
         """Wait for manual pause or Server Load Guard. Returns False if stopped."""
@@ -350,6 +397,16 @@ class PipelineManager:
                 ):
                     self.state.processed += 1
                     self.state.skipped += 1
+                    self._mark_worker_outcome(
+                        worker,
+                        status="skipped",
+                        filename=worker.asset_name,
+                        action_type=action_type,
+                        original_path=item.get("original_path", ""),
+                        original_size=int(item.get("size_bytes", 0)),
+                        reason="Already optimized in a previous run",
+                        user_or_share=item.get("user_name") or item.get("source_name") or "",
+                    )
                     await self.log("info", f"Resume skip (already processed): {worker.asset_name}")
                     await self.emit_state()
                     return
@@ -420,6 +477,16 @@ class PipelineManager:
                 except Exception as exc:
                     self.state.processed += 1
                     self.state.failed += 1
+                    self._mark_worker_outcome(
+                        worker,
+                        status="failed",
+                        filename=worker.asset_name,
+                        action_type=action_type,
+                        original_path=item.get("original_path", ""),
+                        original_size=int(item.get("size_bytes", 0)),
+                        reason=str(exc),
+                        user_or_share=item.get("user_name") or item.get("source_name") or "",
+                    )
                     await self.log("error", f"Failed {worker.asset_name}: {exc}")
                     self.db.record_asset(
                         {
@@ -438,7 +505,16 @@ class PipelineManager:
                     )
                 finally:
                     worker.status = "done"
-                    worker.stage = "Temp Cleanup"
+                    if worker.outcome == "success":
+                        worker.stage = "Completed"
+                        worker.progress_pct = 100.0
+                    elif worker.outcome == "skipped":
+                        worker.stage = "Skipped"
+                        worker.progress_pct = 100.0
+                    elif worker.outcome == "failed":
+                        worker.stage = "Failed"
+                    else:
+                        worker.stage = "Temp Cleanup"
                     self.db.update_job(
                         job_id,
                         processed_items=self.state.processed,
@@ -592,12 +668,26 @@ class PipelineManager:
         if do_live_strip:
             if item.get("is_android_motion_photo"):
                 worker.stage = "Encode / Strip Live MOV"
+                worker.progress_pct = 50.0
                 await self.emit_state()
                 if dry_run:
                     est_mp = int(item.get("live_photo_video_size") or int(item.get("size_bytes", 0) * 0.45))
                     self.state.processed += 1
                     self.state.succeeded += 1
                     self.state.bytes_saved += est_mp
+                    self._mark_worker_outcome(
+                        worker,
+                        status="success",
+                        filename=filename,
+                        action_type="android_motion_strip",
+                        original_path=filename,
+                        new_path=filename,
+                        original_size=item.get("size_bytes", 0),
+                        new_size=max(0, item.get("size_bytes", 0) - est_mp),
+                        bytes_saved=est_mp,
+                        reason=f"Dry-run Motion Photo strip (est. -{est_mp} B)",
+                        user_or_share=user.name,
+                    )
                     self.db.record_asset(
                         {
                             "job_id": job_id,
@@ -639,6 +729,19 @@ class PipelineManager:
                         self.state.processed += 1
                         self.state.succeeded += 1
                         self.state.bytes_saved += bytes_saved
+                        self._mark_worker_outcome(
+                            worker,
+                            status="success",
+                            filename=filename,
+                            action_type="android_motion_strip",
+                            original_path=filename,
+                            new_path=filename,
+                            original_size=orig_size,
+                            new_size=new_size,
+                            bytes_saved=bytes_saved,
+                            reason="Stripped embedded Android Motion Photo video",
+                            user_or_share=user.name,
+                        )
                         self.db.record_asset(
                             {
                                 "job_id": job_id,
@@ -693,6 +796,19 @@ class PipelineManager:
             await self.log("info", f"{'[DRY-RUN] ' if dry_run else ''}Stripped Live Photo .MOV for {filename} (saved {mov_size} B)")
             if strip_live_only or not item.get("eligible_convert"):
                 self.state.processed += 1
+                self._mark_worker_outcome(
+                    worker,
+                    status="success",
+                    filename=filename,
+                    action_type="live_photo_strip",
+                    original_path=f"{filename} (Live .MOV companion)",
+                    new_path=filename,
+                    original_size=mov_size,
+                    new_size=0,
+                    bytes_saved=mov_size,
+                    reason="Unlinked and trashed Live Photo .MOV companion",
+                    user_or_share=user.name,
+                )
                 return
             # Sequential photo/video conversion follows: do not double-count succeeded
             self.state.succeeded -= 1
@@ -700,6 +816,16 @@ class PipelineManager:
         if strip_live_only or not item.get("eligible_convert"):
             self.state.processed += 1
             self.state.skipped += 1
+            self._mark_worker_outcome(
+                worker,
+                status="skipped",
+                filename=filename,
+                action_type=item.get("media_type", "photo") + "_convert",
+                original_path=filename,
+                original_size=int(item.get("size_bytes", 0)),
+                reason="Live-strip-only mode" if strip_live_only else "Does not meet profile conversion rules",
+                user_or_share=user.name,
+            )
             return
 
         media_type = item["media_type"]
@@ -710,6 +836,19 @@ class PipelineManager:
             self.state.succeeded += 1
             est_saved = int(item.get("size_bytes", 0) * (0.45 if media_type == "video" else 0.35))
             self.state.bytes_saved += est_saved
+            self._mark_worker_outcome(
+                worker,
+                status="success",
+                filename=filename,
+                action_type=f"{media_type}_convert",
+                original_path=filename,
+                new_path=out_name,
+                original_size=item.get("size_bytes", 0),
+                new_size=max(0, item.get("size_bytes", 0) - est_saved),
+                bytes_saved=est_saved,
+                reason=f"Dry-run: {filename} -> {out_name}",
+                user_or_share=user.name,
+            )
             self.db.record_asset(
                 {
                     "job_id": job_id,
@@ -737,10 +876,12 @@ class PipelineManager:
             dst_local = work_dir / out_name
 
             worker.stage = "Download"
+            worker.progress_pct = 20.0
             await self.emit_state()
             orig_size = await client.download_original(asset_id, src_local)
 
             worker.stage = "Probe"
+            worker.progress_pct = 35.0
             await self.emit_state()
             orig_probe = await loop.run_in_executor(None, probe_media, src_local)
             if media_type == "video":
@@ -748,6 +889,16 @@ class PipelineManager:
                 if smart_skip:
                     self.state.processed += 1
                     self.state.skipped += 1
+                    self._mark_worker_outcome(
+                        worker,
+                        status="skipped",
+                        filename=filename,
+                        action_type="video_convert",
+                        original_path=filename,
+                        original_size=orig_size,
+                        reason=smart_skip,
+                        user_or_share=user.name,
+                    )
                     self.db.record_asset(
                         {
                             "job_id": job_id,
@@ -769,10 +920,11 @@ class PipelineManager:
             orig_meta_summary = summarize_metadata(orig_meta_raw, orig_probe)
 
             worker.stage = "Encode / Strip Live MOV"
+            worker.progress_pct = 55.0 if media_type == "photo" else 40.0
             await self.emit_state()
 
             def _progress_cb(pct: float, fps: float) -> None:
-                worker.progress_pct = pct
+                worker.progress_pct = max(40.0, min(84.0, 40.0 + pct * 0.44))
                 worker.fps = fps
 
             if media_type == "photo":
@@ -791,6 +943,7 @@ class PipelineManager:
                 )
 
             worker.stage = "Verify"
+            worker.progress_pct = 85.0
             await self.emit_state()
             ver = await loop.run_in_executor(
                 None, verify_converted_media, src_local, dst_local, media_type, None, orig_probe
@@ -800,9 +953,31 @@ class PipelineManager:
 
             new_size = dst_local.stat().st_size
             savings_pct = ((orig_size - new_size) / orig_size * 100.0) if orig_size > 0 else 0.0
-            if savings_pct < cfg.performance.min_savings_percent:
+            larger_or_equal = new_size >= orig_size
+            below_min_pct = cfg.performance.min_savings_percent > 0 and savings_pct < cfg.performance.min_savings_percent
+            if larger_or_equal or below_min_pct:
+                if larger_or_equal:
+                    diff_pct = ((new_size - orig_size) / orig_size * 100.0) if orig_size > 0 else 0.0
+                    reason_msg = (
+                        f"Skipped (converted file is {diff_pct:.1f}% larger than original — kept original)"
+                        if new_size > orig_size
+                        else "Skipped (converted file is not smaller than original — kept original)"
+                    )
+                else:
+                    reason_msg = f"Skipped (minimal savings: {savings_pct:.1f}% < {cfg.performance.min_savings_percent}%)"
                 self.state.processed += 1
                 self.state.skipped += 1
+                self._mark_worker_outcome(
+                    worker,
+                    status="skipped",
+                    filename=filename,
+                    action_type=f"{media_type}_convert",
+                    original_path=filename,
+                    original_size=orig_size,
+                    new_size=new_size,
+                    reason=reason_msg,
+                    user_or_share=user.name,
+                )
                 self.db.record_asset(
                     {
                         "job_id": job_id,
@@ -817,10 +992,10 @@ class PipelineManager:
                         "bytes_saved": 0,
                         "status": "skipped",
                         "dry_run": False,
-                        "error_log": f"Skipped (minimal savings: {savings_pct:.1f}% < {cfg.performance.min_savings_percent}%)",
+                        "error_log": reason_msg,
                     }
                 )
-                await self.log("info", f"Skipped (minimal savings {savings_pct:.1f}%): {filename}")
+                await self.log("info", f"{reason_msg}: {filename}")
                 return
 
             new_probe = await loop.run_in_executor(None, probe_media, dst_local)
@@ -828,16 +1003,19 @@ class PipelineManager:
             new_meta_summary = summarize_metadata(new_meta_raw, new_probe)
 
             worker.stage = "Load Check"
+            worker.progress_pct = 88.0
             await self.emit_state()
             await self.load_guard.wait_if_overloaded(
                 active_lg, self._stop_event, load_cb, immich_queue_fn=immich_queue_fn
             )
 
             worker.stage = "Upload/Write"
+            worker.progress_pct = 92.0
             await self.emit_state()
             new_id = await self._upload_and_transfer_immich_asset(client, asset_id, dst_local, item)
 
             worker.stage = "Safe Trash"
+            worker.progress_pct = 97.0
             await self.emit_state()
             await client.trash_assets([asset_id])
 
@@ -845,6 +1023,21 @@ class PipelineManager:
             self.state.processed += 1
             self.state.succeeded += 1
             self.state.bytes_saved += bytes_saved
+            self._mark_worker_outcome(
+                worker,
+                status="success",
+                filename=filename,
+                action_type=f"{media_type}_convert",
+                original_path=filename,
+                new_path=out_name,
+                original_size=orig_size,
+                new_size=new_size,
+                bytes_saved=bytes_saved,
+                reason=f"Converted to {out_name} (-{savings_pct:.1f}%)",
+                user_or_share=user.name,
+                codec=new_probe.codec_name,
+                encoding_fps=float(enc_info.get("encoding_fps", 0.0)),
+            )
             self.db.record_asset(
                 {
                     "job_id": job_id,
@@ -892,12 +1085,26 @@ class PipelineManager:
         if do_live_strip:
             if item.get("is_android_motion_photo"):
                 worker.stage = "Encode / Strip Live MOV"
+                worker.progress_pct = 50.0
                 await self.emit_state()
                 if dry_run:
                     est_mp = int(item.get("live_photo_video_size") or int(item.get("size_bytes", 0) * 0.45))
                     self.state.processed += 1
                     self.state.succeeded += 1
                     self.state.bytes_saved += est_mp
+                    self._mark_worker_outcome(
+                        worker,
+                        status="success",
+                        filename=filename,
+                        action_type="android_motion_strip",
+                        original_path=rel_path,
+                        new_path=rel_path,
+                        original_size=item.get("size_bytes", 0),
+                        new_size=max(0, item.get("size_bytes", 0) - est_mp),
+                        bytes_saved=est_mp,
+                        reason=f"Dry-run Motion Photo strip (est. -{est_mp} B)",
+                        user_or_share=ext_cfg.name,
+                    )
                     self.db.record_asset(
                         {
                             "job_id": job_id,
@@ -944,6 +1151,19 @@ class PipelineManager:
                     self.state.processed += 1
                     self.state.succeeded += 1
                     self.state.bytes_saved += bytes_saved
+                    self._mark_worker_outcome(
+                        worker,
+                        status="success",
+                        filename=filename,
+                        action_type="android_motion_strip",
+                        original_path=rel_path,
+                        new_path=rel_path,
+                        original_size=orig_size,
+                        new_size=new_size,
+                        bytes_saved=bytes_saved,
+                        reason="Stripped embedded Android Motion Photo video",
+                        user_or_share=ext_cfg.name,
+                    )
                     self.db.record_asset(
                         {
                             "job_id": job_id,
@@ -964,6 +1184,7 @@ class PipelineManager:
                     return
 
             worker.stage = "Safe Trash"
+            worker.progress_pct = 90.0
             await self.emit_state()
             trash_rel = ""
             if not dry_run:
@@ -975,6 +1196,19 @@ class PipelineManager:
             self.state.processed += 1
             self.state.succeeded += 1
             self.state.bytes_saved += size_b
+            self._mark_worker_outcome(
+                worker,
+                status="success",
+                filename=filename,
+                action_type="live_photo_strip",
+                original_path=rel_path,
+                new_path=trash_rel or "(deleted)",
+                original_size=size_b,
+                new_size=0,
+                bytes_saved=size_b,
+                reason="Stripped paired Live Photo .MOV companion",
+                user_or_share=ext_cfg.name,
+            )
             self.db.record_asset(
                 {
                     "job_id": job_id,
@@ -1003,6 +1237,16 @@ class PipelineManager:
         if strip_live_only or not item.get("eligible_convert"):
             self.state.processed += 1
             self.state.skipped += 1
+            self._mark_worker_outcome(
+                worker,
+                status="skipped",
+                filename=filename,
+                action_type=item.get("media_type", "photo") + "_convert",
+                original_path=rel_path,
+                original_size=int(item.get("size_bytes", 0)),
+                reason="Live-strip-only mode" if strip_live_only else "Does not meet profile conversion rules",
+                user_or_share=ext_cfg.name,
+            )
             return
 
         media_type = item["media_type"]
@@ -1015,6 +1259,19 @@ class PipelineManager:
             self.state.succeeded += 1
             est_saved = int(item.get("size_bytes", 0) * (0.45 if media_type == "video" else 0.35))
             self.state.bytes_saved += est_saved
+            self._mark_worker_outcome(
+                worker,
+                status="success",
+                filename=filename,
+                action_type=f"{media_type}_convert",
+                original_path=rel_path,
+                new_path=out_rel,
+                original_size=item.get("size_bytes", 0),
+                new_size=max(0, item.get("size_bytes", 0) - est_saved),
+                bytes_saved=est_saved,
+                reason=f"Dry-run: {rel_path} -> {out_rel}",
+                user_or_share=ext_cfg.name,
+            )
             self.db.record_asset(
                 {
                     "job_id": job_id,
@@ -1040,11 +1297,13 @@ class PipelineManager:
             dst_local = work_dir / out_name
 
             worker.stage = "Download"
+            worker.progress_pct = 20.0
             await self.emit_state()
             await loop.run_in_executor(None, backend.copy_to_temp, rel_path, src_local)
             orig_size = src_local.stat().st_size
 
             worker.stage = "Probe"
+            worker.progress_pct = 35.0
             await self.emit_state()
             orig_probe = await loop.run_in_executor(None, probe_media, src_local)
             if media_type == "video":
@@ -1052,6 +1311,16 @@ class PipelineManager:
                 if smart_skip:
                     self.state.processed += 1
                     self.state.skipped += 1
+                    self._mark_worker_outcome(
+                        worker,
+                        status="skipped",
+                        filename=filename,
+                        action_type="video_convert",
+                        original_path=rel_path,
+                        original_size=orig_size,
+                        reason=smart_skip,
+                        user_or_share=ext_cfg.name,
+                    )
                     self.db.record_asset(
                         {
                             "job_id": job_id,
@@ -1072,10 +1341,11 @@ class PipelineManager:
             orig_meta_summary = summarize_metadata(orig_meta_raw, orig_probe)
 
             worker.stage = "Encode / Strip Live MOV"
+            worker.progress_pct = 55.0 if media_type == "photo" else 40.0
             await self.emit_state()
 
             def _progress_cb(pct: float, fps: float) -> None:
-                worker.progress_pct = pct
+                worker.progress_pct = max(40.0, min(84.0, 40.0 + pct * 0.44))
                 worker.fps = fps
 
             if media_type == "photo":
@@ -1094,6 +1364,7 @@ class PipelineManager:
                 )
 
             worker.stage = "Verify"
+            worker.progress_pct = 85.0
             await self.emit_state()
             ver = await loop.run_in_executor(
                 None, verify_converted_media, src_local, dst_local, media_type, None, orig_probe
@@ -1103,9 +1374,31 @@ class PipelineManager:
 
             new_size = dst_local.stat().st_size
             savings_pct = ((orig_size - new_size) / orig_size * 100.0) if orig_size > 0 else 0.0
-            if savings_pct < cfg.performance.min_savings_percent:
+            larger_or_equal = new_size >= orig_size
+            below_min_pct = cfg.performance.min_savings_percent > 0 and savings_pct < cfg.performance.min_savings_percent
+            if larger_or_equal or below_min_pct:
+                if larger_or_equal:
+                    diff_pct = ((new_size - orig_size) / orig_size * 100.0) if orig_size > 0 else 0.0
+                    reason_msg = (
+                        f"Skipped (converted file is {diff_pct:.1f}% larger than original — kept original)"
+                        if new_size > orig_size
+                        else "Skipped (converted file is not smaller than original — kept original)"
+                    )
+                else:
+                    reason_msg = f"Skipped (minimal savings: {savings_pct:.1f}% < {cfg.performance.min_savings_percent}%)"
                 self.state.processed += 1
                 self.state.skipped += 1
+                self._mark_worker_outcome(
+                    worker,
+                    status="skipped",
+                    filename=filename,
+                    action_type=f"{media_type}_convert",
+                    original_path=rel_path,
+                    original_size=orig_size,
+                    new_size=new_size,
+                    reason=reason_msg,
+                    user_or_share=ext_cfg.name,
+                )
                 self.db.record_asset(
                     {
                         "job_id": job_id,
@@ -1119,10 +1412,10 @@ class PipelineManager:
                         "bytes_saved": 0,
                         "status": "skipped",
                         "dry_run": False,
-                        "error_log": f"Skipped (minimal savings: {savings_pct:.1f}% < {cfg.performance.min_savings_percent}%)",
+                        "error_log": reason_msg,
                     }
                 )
-                await self.log("info", f"Skipped (minimal savings {savings_pct:.1f}%): {rel_path}")
+                await self.log("info", f"{reason_msg}: {rel_path}")
                 return
 
             new_probe = await loop.run_in_executor(None, probe_media, dst_local)
@@ -1130,6 +1423,7 @@ class PipelineManager:
             new_meta_summary = summarize_metadata(new_meta_raw, new_probe)
 
             worker.stage = "Upload/Write"
+            worker.progress_pct = 92.0
             await self.emit_state()
             if out_rel != rel_path and await loop.run_in_executor(None, backend.exists, out_rel):
                 raise FileExistsError(f"Destination already exists ({out_rel}) — refusing to overwrite; original preserved")
@@ -1147,6 +1441,7 @@ class PipelineManager:
                 raise
 
             worker.stage = "Safe Trash"
+            worker.progress_pct = 97.0
             await self.emit_state()
             if out_rel != rel_path:
                 # Preserve companion .xmp sidecar if present on external volume/share
@@ -1169,6 +1464,21 @@ class PipelineManager:
             self.state.processed += 1
             self.state.succeeded += 1
             self.state.bytes_saved += bytes_saved
+            self._mark_worker_outcome(
+                worker,
+                status="success",
+                filename=filename,
+                action_type=f"{media_type}_convert",
+                original_path=rel_path,
+                new_path=out_rel,
+                original_size=orig_size,
+                new_size=new_size,
+                bytes_saved=bytes_saved,
+                reason=f"Converted to {out_name} (-{savings_pct:.1f}%)",
+                user_or_share=ext_cfg.name,
+                codec=new_probe.codec_name,
+                encoding_fps=float(enc_info.get("encoding_fps", 0.0)),
+            )
             self.db.record_asset(
                 {
                     "job_id": job_id,

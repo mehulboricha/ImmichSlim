@@ -1044,7 +1044,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 />
               </div>
               <div>
-                <label className="text-slate-400 block mb-1">Minimum Space Savings (%)</label>
+                <label className="text-slate-400 block mb-1">Min Savings % (0 = keep any smaller file)</label>
                 <input
                   type="number"
                   min={0}

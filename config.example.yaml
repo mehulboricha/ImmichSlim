@@ -21,7 +21,7 @@ auth:
 performance:
   photo_workers: 4
   video_workers: 2
-  min_savings_percent: 10.0
+  min_savings_percent: 0.0
   global_age_days: 365
 
 immich_instances:

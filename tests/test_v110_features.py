@@ -518,3 +518,31 @@ async def test_live_policy_keep_enforcement_and_background_scan_manager(tmp_path
     vb.delete_from_mirror_trash("old.jpg")
     assert not trash_file.exists()
     assert live_file.exists()
+
+    # 6. Default min_savings_percent is 0.0 (keep any smaller file) and build_job_report includes items/reasons
+    from backend.config import PerformanceConfig
+
+    assert PerformanceConfig().min_savings_percent == 0.0
+    db2 = Database(tmp_path / "report.db")
+    jid = db2.create_job("internal", "UserA", "immichslim_default", False, 2)
+    db2.record_asset(
+        {
+            "job_id": jid,
+            "mode": "internal",
+            "action_type": "photo_convert",
+            "user_or_share": "UserA",
+            "original_id": "id1",
+            "original_path": "larger.jpg",
+            "original_size": 1000,
+            "new_size": 1068,
+            "bytes_saved": 0,
+            "status": "skipped",
+            "dry_run": False,
+            "error_log": "Skipped (converted file is 6.8% larger than original — kept original)",
+        }
+    )
+    rep = db2.build_job_report(jid)
+    assert len(rep["items"]) == 1
+    assert rep["items"][0]["status"] == "skipped"
+    assert "6.8% larger" in rep["items"][0]["reason"]
+    db2.close()
