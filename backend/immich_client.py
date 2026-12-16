@@ -244,6 +244,59 @@ class ImmichClient:
             )
             resp.raise_for_status()
 
+    async def list_trashed_assets(
+        self,
+        page_size: int = 250,
+        max_pages: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Paginate POST /api/search/metadata for trashed internal assets only."""
+        assets: list[dict[str, Any]] = []
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            for page in range(1, max_pages + 1):
+                payload = {
+                    "isExternal": False,
+                    "isTrashed": True,
+                    "withDeleted": True,
+                    "withExif": True,
+                    "page": page,
+                    "size": page_size,
+                }
+                resp = await client.post(
+                    f"{self.api_url}/search/metadata",
+                    headers=self._headers(),
+                    json=payload,
+                )
+                resp.raise_for_status()
+                body = resp.json()
+                items = body.get("assets", {}).get("items", [])
+                if not items:
+                    break
+                for a in items:
+                    if a.get("isTrashed") is True and a.get("isExternal") is not True:
+                        assets.append(a)
+                if not body.get("assets", {}).get("nextPage"):
+                    break
+        return assets
+
+    async def permanently_delete_assets(self, asset_ids: list[str]) -> None:
+        """Permanently delete trashed assets via DELETE /api/assets (force=True)."""
+        if not asset_ids:
+            return
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.request(
+                "DELETE",
+                f"{self.api_url}/assets",
+                headers=self._headers(),
+                json={"ids": asset_ids, "force": True},
+            )
+            resp.raise_for_status()
+
+    async def empty_trash(self) -> None:
+        """Empty the user's Immich Trash via POST /api/trash/empty."""
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(f"{self.api_url}/trash/empty", headers=self._headers())
+            resp.raise_for_status()
+
     async def restore_from_trash(self, asset_ids: list[str]) -> None:
         """Restore previously trashed assets via Immich Trash restore endpoint."""
         if not asset_ids:
@@ -375,11 +428,15 @@ def classify_internal_candidates(
             continue
 
         eligible_live_strip = (
-            is_live or (is_android_motion and profile.live_photo.include_android_motion_photos)
-        ) and (age_days >= live_age_threshold)
+            (profile.live_photo.policy == "strip")
+            and (is_live or (is_android_motion and profile.live_photo.include_android_motion_photos))
+            and (age_days >= live_age_threshold)
+        )
         media_kind = "photo" if atype == "IMAGE" else "video"
         skip_reason = evaluate_profile_skip_reason(filename, media_kind, profile)
-        eligible_convert = (age_days >= global_age_days) and (skip_reason is None)
+        # When Live Photo policy is 'keep', protect Live Photos so converting/trashing the still doesn't orphan the .MOV pair
+        protect_live_still = is_live and profile.live_photo.policy == "keep"
+        eligible_convert = (not protect_live_still) and (age_days >= global_age_days) and (skip_reason is None)
 
         if not eligible_live_strip and not eligible_convert:
             continue

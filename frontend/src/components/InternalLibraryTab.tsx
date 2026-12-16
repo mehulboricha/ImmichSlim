@@ -9,9 +9,10 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  XCircle,
 } from 'lucide-react';
-import { api, formatBytes } from '../api/client';
-import type { CandidateItem, ConversionProfile, ImmichInstanceConfig } from '../types';
+import { formatBytes } from '../api/client';
+import type { CandidateItem, ConversionProfile, ImmichInstanceConfig, ScanState } from '../types';
 
 interface InternalLibraryTabProps {
   instances: ImmichInstanceConfig[];
@@ -19,6 +20,17 @@ interface InternalLibraryTabProps {
   activeProfileId: string;
   globalAgeDays: number;
   dryRun: boolean;
+  scanState: ScanState;
+  selectedInstance: string;
+  onSelectInstance: (id: string) => void;
+  selectedUser: string;
+  onSelectUser: (id: string) => void;
+  mediaFilter: string;
+  onSelectMediaFilter: (f: string) => void;
+  selectedIds: Set<string>;
+  onChangeSelectedIds: React.Dispatch<React.SetStateAction<Set<string>>>;
+  onStartScan: () => void;
+  onCancelScan: () => void;
   onStartJob: (opts: {
     items: CandidateItem[];
     profileId: string;
@@ -35,19 +47,27 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   activeProfileId,
   globalAgeDays,
   dryRun,
+  scanState,
+  selectedInstance,
+  onSelectInstance,
+  selectedUser,
+  onSelectUser,
+  mediaFilter,
+  onSelectMediaFilter,
+  selectedIds,
+  onChangeSelectedIds,
+  onStartScan,
+  onCancelScan,
   onStartJob,
   onRequireLiveConfirm,
   onVisualCompare,
 }) => {
-  const [selectedInstance, setSelectedInstance] = useState('all');
-  const [selectedUser, setSelectedUser] = useState('all');
-  const [mediaFilter, setMediaFilter] = useState('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
-  const [loading, setLoading] = useState(false);
-  const [candidates, setCandidates] = useState<CandidateItem[]>([]);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [scanErrors, setScanErrors] = useState<any[]>([]);
-  const [liveMovBytes, setLiveMovBytes] = useState(0);
+
+  const loading = scanState.running;
+  const candidates = scanState.candidates || [];
+  const scanErrors = scanState.errors || [];
+  const liveMovBytes = scanState.live_mov_reclaimable_bytes || 0;
 
   const enabledInstances = instances.filter((i) => i.enabled);
   const users = instances.flatMap((inst) =>
@@ -69,29 +89,8 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
     return profiles.find((p) => p.id === pid) || profiles[0];
   };
 
-  const handleScan = async () => {
-    setLoading(true);
-    setScanErrors([]);
-    try {
-      const res = await api.scanInternal({
-        instance_id: selectedInstance,
-        user_id: selectedUser,
-        media_filter: mediaFilter,
-        profile_id: effectiveProfileId,
-      });
-      setCandidates(res.candidates || []);
-      setScanErrors(res.errors || []);
-      setLiveMovBytes(res.live_mov_reclaimable_bytes || 0);
-      setSelectedIds(new Set());
-    } catch (err: any) {
-      setScanErrors([{ user: 'Scan', error: err.message }]);
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const toggleOne = (id: string) => {
-    setSelectedIds((prev) => {
+    onChangeSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -100,7 +99,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   };
 
   const selectFirstN = (n: number) => {
-    setSelectedIds(new Set(candidates.slice(0, n).map((c) => c.id)));
+    onChangeSelectedIds(new Set(candidates.slice(0, n).map((c) => c.id)));
   };
 
   const selectedItems =
@@ -138,12 +137,33 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          <button onClick={handleScan} disabled={loading} className="btn-primary">
+          {loading && (
+            <button onClick={onCancelScan} className="btn-secondary text-rose-300 border-rose-500/30">
+              <XCircle className="w-3.5 h-3.5" /> Cancel Scan
+            </button>
+          )}
+          <button onClick={onStartScan} disabled={loading} className="btn-primary">
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            {loading ? 'Scanning...' : 'Scan Internal Assets'}
+            {loading ? 'Scanning in Background...' : 'Scan Internal Assets'}
           </button>
         </div>
       </div>
+
+      {loading && (
+        <div className="p-3.5 rounded-xl bg-indigo-500/10 border border-indigo-500/30 text-xs text-indigo-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <RefreshCw className="w-4 h-4 animate-spin text-indigo-400 shrink-0" />
+            <span>
+              {scanState.message || 'Scanning internal assets in background...'} (continues even if you switch pages)
+            </span>
+          </div>
+          {scanState.total_targets > 0 && (
+            <span className="font-mono text-[11px] text-indigo-300">
+              {scanState.completed_targets}/{scanState.total_targets} targets · {candidates.length} found
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Instance First -> Then User -> Media Filter */}
       <div className="glass-card p-4 space-y-3">
@@ -158,8 +178,8 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
                 <>
                   <button
                     onClick={() => {
-                      setSelectedInstance('all');
-                      setSelectedUser('all');
+                      onSelectInstance('all');
+                      onSelectUser('all');
                     }}
                     className={`px-3 py-1 rounded-full text-xs font-medium transition ${
                       selectedInstance === 'all'
@@ -173,8 +193,8 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
                     <button
                       key={inst.id}
                       onClick={() => {
-                        setSelectedInstance(inst.id);
-                        setSelectedUser('all');
+                        onSelectInstance(inst.id);
+                        onSelectUser('all');
                       }}
                       className={`px-3 py-1 rounded-full text-xs font-medium transition ${
                         selectedInstance === inst.id
@@ -193,7 +213,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
             <div className="flex items-center gap-1.5 flex-wrap pt-2 border-t border-slate-800/70">
               <span className="text-xs text-slate-400 font-medium mr-1">User:</span>
               <button
-                onClick={() => setSelectedUser('all')}
+                onClick={() => onSelectUser('all')}
                 className={`px-3 py-1 rounded-full text-xs font-medium transition ${
                   selectedUser === 'all'
                     ? 'bg-indigo-600 text-white'
@@ -205,7 +225,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
               {visibleUsers.map((u) => (
                 <button
                   key={u.id}
-                  onClick={() => setSelectedUser(u.id)}
+                  onClick={() => onSelectUser(u.id)}
                   className={`px-3 py-1 rounded-full text-xs font-medium transition ${
                     selectedUser === u.id
                       ? 'bg-indigo-600 text-white'
@@ -230,7 +250,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
             ].map((m) => (
               <button
                 key={m.id}
-                onClick={() => setMediaFilter(m.id)}
+                onClick={() => onSelectMediaFilter(m.id)}
                 className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
                   mediaFilter === m.id ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'
                 }`}
@@ -266,7 +286,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
               </button>
               <button
                 onClick={() =>
-                  setSelectedIds(
+                  onChangeSelectedIds(
                     selectedIds.size === candidates.length
                       ? new Set()
                       : new Set(candidates.map((c) => c.id))

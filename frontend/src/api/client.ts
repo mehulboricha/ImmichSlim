@@ -92,14 +92,42 @@ export const api = {
   getDashboardStats: () => request<any>('/api/dashboard/stats'),
   testImmichUser: (user: ImmichUserConfig) =>
     request<any>('/api/internal/users/test', { method: 'POST', body: JSON.stringify(user) }),
+  getScanStatus: () => request<any>('/api/scan/status'),
+  startInternalScan: (payload: {
+    instance_id?: string;
+    user_id?: string;
+    media_filter?: string;
+    profile_id?: string;
+  }) => request<any>('/api/internal/scan/start', { method: 'POST', body: JSON.stringify(payload) }),
+  startExternalScan: (payload: {
+    source_id?: string;
+    media_filter?: string;
+    profile_id?: string;
+  }) => request<any>('/api/external/scan/start', { method: 'POST', body: JSON.stringify(payload) }),
+  cancelScan: (mode: 'internal' | 'external') =>
+    request<any>(`/api/scan/cancel/${mode}`, { method: 'POST' }),
   scanInternal: (params: Record<string, string | number>) => {
     const qs = new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString();
     return request<any>(`/api/internal/scan?${qs}`);
   },
+  listInternalTrash: (instanceId = 'all', userId = 'all') =>
+    request<{ items: any[]; count: number; total_bytes: number; errors: any[] }>(
+      `/api/internal/trash?instance_id=${encodeURIComponent(instanceId)}&user_id=${encodeURIComponent(userId)}`
+    ),
   restoreFromTrash: (user_id: string, asset_ids: string[]) =>
     request<any>('/api/internal/restore-trash', {
       method: 'POST',
       body: JSON.stringify({ user_id, asset_ids }),
+    }),
+  deleteInternalTrash: (user_id: string, asset_ids: string[]) =>
+    request<any>('/api/internal/trash/delete', {
+      method: 'POST',
+      body: JSON.stringify({ user_id, asset_ids }),
+    }),
+  emptyInternalTrash: (instance_id = 'all', user_id = 'all') =>
+    request<any>('/api/internal/trash/empty', {
+      method: 'POST',
+      body: JSON.stringify({ instance_id, user_id }),
     }),
   testExternalSource: (source: ExternalSourceConfig) =>
     request<any>('/api/external/test', { method: 'POST', body: JSON.stringify(source) }),
@@ -122,6 +150,25 @@ export const api = {
     const qs = new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString();
     return request<any>(`/api/external/scan?${qs}`);
   },
+  listExternalTrash: (sourceId = 'all') =>
+    request<{ source_id: string; items: any[]; count: number; total_bytes: number; errors?: any[] }>(
+      `/api/external/trash?source_id=${encodeURIComponent(sourceId)}`
+    ),
+  restoreExternalTrash: (source_id: string, rel_paths: string[]) =>
+    request<{ ok: boolean; restored: string[] }>('/api/external/trash/restore', {
+      method: 'POST',
+      body: JSON.stringify({ source_id, rel_paths }),
+    }),
+  deleteExternalTrash: (source_id: string, rel_paths: string[]) =>
+    request<{ ok: boolean; deleted: number }>('/api/external/trash/delete', {
+      method: 'POST',
+      body: JSON.stringify({ source_id, rel_paths }),
+    }),
+  purgeExternalTrash: (source_id: string, older_than_days: number | null) =>
+    request<{ ok: boolean; deleted_files: number; freed_bytes: number }>('/api/external/trash/purge', {
+      method: 'POST',
+      body: JSON.stringify({ source_id, older_than_days }),
+    }),
   startJob: (payload: {
     mode: 'internal' | 'external';
     items: any[];
@@ -148,20 +195,6 @@ export const api = {
       `/api/jobs/${encodeURIComponent(jobId)}/undo`,
       { method: 'POST' }
     ),
-  listExternalTrash: (sourceId: string) =>
-    request<{ source_id: string; items: any[]; count: number; total_bytes: number }>(
-      `/api/external/trash?source_id=${encodeURIComponent(sourceId)}`
-    ),
-  restoreExternalTrash: (source_id: string, rel_paths: string[]) =>
-    request<{ ok: boolean; restored: string[] }>('/api/external/trash/restore', {
-      method: 'POST',
-      body: JSON.stringify({ source_id, rel_paths }),
-    }),
-  purgeExternalTrash: (source_id: string, older_than_days: number | null) =>
-    request<{ ok: boolean; deleted_files: number; freed_bytes: number }>('/api/external/trash/purge', {
-      method: 'POST',
-      body: JSON.stringify({ source_id, older_than_days }),
-    }),
   visualPreview: (payload: {
     mode: 'internal' | 'external';
     item_id: string;

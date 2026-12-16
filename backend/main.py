@@ -36,7 +36,6 @@ from backend.config import (
     mask_config,
     merge_masked_secrets,
     resolve_admin_immich_credentials,
-    resolve_conversion_age_days,
 )
 from backend.database import Database
 from backend.external_source import (
@@ -44,9 +43,8 @@ from backend.external_source import (
     browse_volume_directory,
     get_storage_backend,
     pick_macos_folder,
-    scan_external_candidates,
 )
-from backend.immich_client import ImmichClient, classify_internal_candidates
+from backend.immich_client import ImmichClient
 from backend.load_guard import LoadGuard
 from backend.media_engine import (
     convert_photo,
@@ -58,6 +56,7 @@ from backend.media_engine import (
 from backend.pipeline import PipelineManager
 from backend.power_guard import get_battery_status
 from backend.preflight import check_preflight
+from backend.scan_manager import ScanManager
 from backend.scheduler import generate_schedule_snippets
 from backend.temp_manager import TempManager
 
@@ -72,6 +71,9 @@ class AppRuntime:
         self.temp_mgr = TempManager(cfg.app.temp_dir)
         self.load_guard = LoadGuard(db=self.db)
         self.pipeline = PipelineManager(self.db, self.temp_mgr, self.load_guard)
+        self.scan_mgr = ScanManager(
+            emit_cb=lambda msg: self.pipeline._broadcast(msg["type"], msg["data"])
+        )
         self._load_task: asyncio.Task[None] | None = None
 
 
@@ -155,6 +157,7 @@ async def lifespan(app: FastAPI):
     finally:
         if rt._load_task:
             rt._load_task.cancel()
+        await rt.scan_mgr.shutdown()
         # Automatic lifecycle cleanup on server shutdown
         rt.temp_mgr.shutdown_wipe()
         get_exiftool().shutdown()
@@ -227,6 +230,22 @@ class RestoreTrashRequest(BaseModel):
     asset_ids: list[str]
 
 
+class InternalTrashEmptyRequest(BaseModel):
+    instance_id: str = "all"
+    user_id: str = "all"
+
+
+class ScanStartRequest(BaseModel):
+    instance_id: str = "all"
+    user_id: str = "all"
+    source_id: str = "all"
+    media_filter: str = "all"
+    global_age_days: int | None = None
+    live_age_mode: str | None = None
+    live_custom_days: int | None = None
+    profile_id: str | None = None
+
+
 class RetryFailedRequest(BaseModel):
     history_ids: list[int] | None = None
     dry_run: bool = False
@@ -240,6 +259,11 @@ class ExternalTrashRestoreRequest(BaseModel):
 class ExternalTrashPurgeRequest(BaseModel):
     source_id: str
     older_than_days: int | None = None
+
+
+class ExternalTrashDeleteRequest(BaseModel):
+    source_id: str
+    rel_paths: list[str]
 
 
 class VisualPreviewRequest(BaseModel):
@@ -575,17 +599,33 @@ async def test_immich_user(user: ImmichUserConfig) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _apply_live_overrides(
-    prof: ConversionProfile,
-    live_age_mode: str | None,
-    live_custom_days: int | None,
-) -> ConversionProfile:
-    out = copy.deepcopy(prof)
-    if live_age_mode in ("same_as_global", "immediate", "custom_days"):
-        out.live_photo.age_mode = live_age_mode  # type: ignore[assignment]
-    if live_custom_days is not None:
-        out.live_photo.custom_age_days = live_custom_days
-    return out
+@app.get("/api/scan/status")
+def scan_status() -> dict[str, Any]:
+    return get_runtime().scan_mgr.get_all_states()
+
+
+@app.post("/api/scan/cancel/{mode}")
+async def cancel_scan(mode: str) -> dict[str, Any]:
+    if mode not in ("internal", "external"):
+        raise HTTPException(status_code=400, detail="Scan mode must be internal or external")
+    cancelled = await get_runtime().scan_mgr.cancel(mode)
+    return {"ok": True, "cancelled": cancelled, "scans": get_runtime().scan_mgr.get_all_states()}
+
+
+@app.post("/api/internal/scan/start")
+async def start_internal_scan(req: ScanStartRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    started, state = await rt.scan_mgr.start_internal(
+        rt.cfg_mgr.get(),
+        instance_id=req.instance_id,
+        user_id=req.user_id,
+        media_filter=req.media_filter,
+        global_age_days=req.global_age_days,
+        live_age_mode=req.live_age_mode,
+        live_custom_days=req.live_custom_days,
+        profile_id=req.profile_id,
+    )
+    return {"ok": True, "started": started, "scan": state.to_dict()}
 
 
 @app.get("/api/internal/scan")
@@ -599,38 +639,91 @@ async def scan_internal(
     profile_id: str | None = None,
 ) -> dict[str, Any]:
     rt = get_runtime()
-    cfg = rt.cfg_mgr.get()
-    use_inst_prof = not profile_id or profile_id == "__instance__"
-    explicit_prof = None if use_inst_prof else _apply_live_overrides(cfg.get_profile(profile_id), live_age_mode, live_custom_days)
+    return await rt.scan_mgr.run_internal_sync(
+        rt.cfg_mgr.get(),
+        instance_id=instance_id,
+        user_id=user_id,
+        media_filter=media_filter,
+        global_age_days=global_age_days,
+        live_age_mode=live_age_mode,
+        live_custom_days=live_custom_days,
+        profile_id=profile_id,
+    )
 
-    all_candidates: list[dict[str, Any]] = []
+
+@app.get("/api/internal/trash")
+async def list_internal_trash(
+    instance_id: str = "all",
+    user_id: str = "all",
+) -> dict[str, Any]:
+    rt = get_runtime()
+    cfg = rt.cfg_mgr.get()
+    items: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     for inst, u in cfg.iter_immich_users():
         if instance_id != "all" and inst.id != instance_id:
             continue
         if user_id != "all" and u.id != user_id:
             continue
-        prof = explicit_prof or _apply_live_overrides(inst.get_effective_profile(cfg), live_age_mode, live_custom_days)
-        age_days = resolve_conversion_age_days(cfg.performance.global_age_days, prof, global_age_days)
         try:
-            client = ImmichClient(u.server_url, u.api_key)
-            raw_assets = await client.search_internal_assets()
-            cands = classify_internal_candidates(
-                raw_assets, u, age_days, prof, media_filter=media_filter
-            )
-            all_candidates.extend(cands)
+            trashed = await ImmichClient(u.server_url, u.api_key).list_trashed_assets()
+            for a in trashed:
+                exif = a.get("exifInfo") or {}
+                items.append(
+                    {
+                        "id": a.get("id", ""),
+                        "user_id": u.id,
+                        "user_name": u.name,
+                        "instance_id": inst.id,
+                        "instance_name": inst.name,
+                        "filename": a.get("originalFileName") or (a.get("originalPath") or "").split("/")[-1],
+                        "original_path": a.get("originalPath") or "",
+                        "media_type": "video" if str(a.get("type", "")).upper() == "VIDEO" else "photo",
+                        "size_bytes": int(exif.get("fileSizeInByte") or 0),
+                        "trashed_at": a.get("deletedAt") or a.get("updatedAt") or "",
+                        "file_created_at": a.get("fileCreatedAt") or "",
+                        "is_live_photo": bool(a.get("livePhotoVideoId")),
+                        "is_favorite": bool(a.get("isFavorite")),
+                    }
+                )
         except Exception as exc:
             errors.append({"user": f"{inst.name} · {u.name}", "error": str(exc)})
+    total_bytes = sum(int(i.get("size_bytes", 0)) for i in items)
+    return {"items": items, "count": len(items), "total_bytes": total_bytes, "errors": errors}
 
-    total_bytes = sum(c.get("size_bytes", 0) for c in all_candidates)
-    live_mov_bytes = sum(c.get("live_photo_video_size", 0) for c in all_candidates if c.get("eligible_live_strip"))
-    return {
-        "candidates": all_candidates,
-        "count": len(all_candidates),
-        "total_bytes": total_bytes,
-        "live_mov_reclaimable_bytes": live_mov_bytes,
-        "errors": errors,
-    }
+
+@app.post("/api/internal/trash/delete")
+async def delete_internal_trash(req: RestoreTrashRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    found = rt.cfg_mgr.get().find_user(req.user_id)
+    if not found:
+        raise HTTPException(status_code=404, detail="User not found")
+    _inst, user = found
+    client = ImmichClient(user.server_url, user.api_key)
+    try:
+        await client.permanently_delete_assets(req.asset_ids)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "deleted": len(req.asset_ids)}
+
+
+@app.post("/api/internal/trash/empty")
+async def empty_internal_trash(req: InternalTrashEmptyRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    cfg = rt.cfg_mgr.get()
+    emptied_users: list[str] = []
+    errors: list[dict[str, str]] = []
+    for inst, u in cfg.iter_immich_users():
+        if req.instance_id != "all" and inst.id != req.instance_id:
+            continue
+        if req.user_id != "all" and u.id != req.user_id:
+            continue
+        try:
+            await ImmichClient(u.server_url, u.api_key).empty_trash()
+            emptied_users.append(f"{inst.name} · {u.name}")
+        except Exception as exc:
+            errors.append({"user": f"{inst.name} · {u.name}", "error": str(exc)})
+    return {"ok": len(errors) == 0, "emptied_users": emptied_users, "errors": errors}
 
 
 @app.get("/api/internal/thumbnail/{user_id}/{asset_id}")
@@ -736,8 +829,24 @@ def external_tree(source_id: str, rel_path: str = "", depth: int = 2) -> list[di
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/api/external/scan/start")
+async def start_external_scan(req: ScanStartRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    started, state = await rt.scan_mgr.start_external(
+        rt.cfg_mgr.get(),
+        rt.temp_mgr.temp_dir,
+        source_id=req.source_id,
+        media_filter=req.media_filter,
+        global_age_days=req.global_age_days,
+        live_age_mode=req.live_age_mode,
+        live_custom_days=req.live_custom_days,
+        profile_id=req.profile_id,
+    )
+    return {"ok": True, "started": started, "scan": state.to_dict()}
+
+
 @app.get("/api/external/scan")
-def scan_external(
+async def scan_external(
     source_id: str = "all",
     media_filter: str = "all",
     global_age_days: int | None = None,
@@ -746,40 +855,16 @@ def scan_external(
     profile_id: str | None = None,
 ) -> dict[str, Any]:
     rt = get_runtime()
-    cfg = rt.cfg_mgr.get()
-    use_inst_prof = not profile_id or profile_id == "__instance__"
-    explicit_prof = None if use_inst_prof else _apply_live_overrides(cfg.get_profile(profile_id), live_age_mode, live_custom_days)
-
-    candidates: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
-    for src in cfg.external_sources:
-        if not src.enabled:
-            continue
-        if source_id != "all" and src.id != source_id:
-            continue
-        base_prof = src.get_effective_profile(cfg)
-        prof = explicit_prof or _apply_live_overrides(base_prof, live_age_mode, live_custom_days)
-        age_days = resolve_conversion_age_days(cfg.performance.global_age_days, prof, global_age_days)
-        try:
-            cands = scan_external_candidates(
-                src,
-                global_age_days=age_days,
-                profile=prof,
-                temp_dir=rt.temp_mgr.temp_dir,
-                media_filter=media_filter,
-            )
-            candidates.extend(cands)
-        except Exception as exc:
-            errors.append({"source": src.name, "error": str(exc)})
-
-    return {
-        "candidates": candidates,
-        "count": len(candidates),
-        "total_bytes": sum(c.get("size_bytes", 0) for c in candidates),
-        "live_verified_count": sum(1 for c in candidates if c.get("live_verified")),
-        "live_warning_count": sum(1 for c in candidates if c.get("safety_warning")),
-        "errors": errors,
-    }
+    return await rt.scan_mgr.run_external_sync(
+        rt.cfg_mgr.get(),
+        rt.temp_mgr.temp_dir,
+        source_id=source_id,
+        media_filter=media_filter,
+        global_age_days=global_age_days,
+        live_age_mode=live_age_mode,
+        live_custom_days=live_custom_days,
+        profile_id=profile_id,
+    )
 
 
 @app.post("/api/jobs/start")
@@ -839,17 +924,33 @@ def power_status() -> dict[str, Any]:
 
 
 @app.get("/api/external/trash")
-def list_external_trash(source_id: str) -> dict[str, Any]:
+def list_external_trash(source_id: str = "all") -> dict[str, Any]:
     rt = get_runtime()
-    src = next((s for s in rt.cfg_mgr.get().external_sources if s.id == source_id), None)
-    if not src:
+    cfg = rt.cfg_mgr.get()
+    targets = [
+        s for s in cfg.external_sources if (source_id == "all" and s.enabled) or s.id == source_id
+    ]
+    if source_id != "all" and not targets:
         raise HTTPException(status_code=404, detail="External source not found")
-    try:
-        items = get_storage_backend(src).list_mirror_trash()
-        total_bytes = sum(int(i.get("size_bytes", 0)) for i in items)
-        return {"source_id": source_id, "items": items, "count": len(items), "total_bytes": total_bytes}
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    items: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for src in targets:
+        try:
+            src_items = get_storage_backend(src).list_mirror_trash()
+            for item in src_items:
+                items.append({**item, "source_id": src.id, "source_name": src.name})
+        except Exception as exc:
+            if source_id != "all":
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            errors.append({"source": src.name, "error": str(exc)})
+    total_bytes = sum(int(i.get("size_bytes", 0)) for i in items)
+    return {
+        "source_id": source_id,
+        "items": items,
+        "count": len(items),
+        "total_bytes": total_bytes,
+        "errors": errors,
+    }
 
 
 @app.post("/api/external/trash/restore")
@@ -863,14 +964,34 @@ def restore_external_trash(req: ExternalTrashRestoreRequest) -> dict[str, Any]:
     return {"ok": True, "restored": restored}
 
 
-@app.post("/api/external/trash/purge")
-def purge_external_trash(req: ExternalTrashPurgeRequest) -> dict[str, Any]:
+@app.post("/api/external/trash/delete")
+def delete_external_trash(req: ExternalTrashDeleteRequest) -> dict[str, Any]:
     rt = get_runtime()
     src = next((s for s in rt.cfg_mgr.get().external_sources if s.id == req.source_id), None)
     if not src:
         raise HTTPException(status_code=404, detail="External source not found")
-    res = get_storage_backend(src).purge_mirror_trash(older_than_days=req.older_than_days)
-    return {"ok": True, **res}
+    backend = get_storage_backend(src)
+    for p in req.rel_paths:
+        backend.delete_from_mirror_trash(p)
+    return {"ok": True, "deleted": len(req.rel_paths)}
+
+
+@app.post("/api/external/trash/purge")
+def purge_external_trash(req: ExternalTrashPurgeRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    cfg = rt.cfg_mgr.get()
+    targets = [
+        s for s in cfg.external_sources if (req.source_id == "all" and s.enabled) or s.id == req.source_id
+    ]
+    if req.source_id != "all" and not targets:
+        raise HTTPException(status_code=404, detail="External source not found")
+    deleted_files = 0
+    freed_bytes = 0
+    for src in targets:
+        res = get_storage_backend(src).purge_mirror_trash(older_than_days=req.older_than_days)
+        deleted_files += int(res.get("deleted_files", 0))
+        freed_bytes += int(res.get("freed_bytes", 0))
+    return {"ok": True, "deleted_files": deleted_files, "freed_bytes": freed_bytes}
 
 
 @app.get("/api/jobs")
@@ -1029,6 +1150,7 @@ async def websocket_events(ws: WebSocket) -> None:
         init_state["load"] = rt.load_guard.latest.to_dict()
         init_state["instance_loads"] = list(rt.load_guard.instance_readings.values())
         await ws.send_text(json.dumps({"type": "state", "data": init_state}))
+        await ws.send_text(json.dumps({"type": "scan_state", "data": rt.scan_mgr.get_all_states()}))
         for entry in list(rt.pipeline.logs)[-50:]:
             await ws.send_text(json.dumps({"type": "log", "data": entry}))
 

@@ -386,3 +386,135 @@ def test_smb_share_enum_ndr_parser_and_volume_browser(tmp_path: Path) -> None:
     res = browse_volume_directory(str(tmp_path))
     assert res["path"] == str(tmp_path.resolve())
     assert [e["name"] for e in res["entries"]] == ["Photos"]
+
+
+@pytest.mark.asyncio
+async def test_live_policy_keep_enforcement_and_background_scan_manager(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock, patch
+
+    from backend.config import (
+        ConversionProfile,
+        ExternalSourceConfig,
+        ImmichInstanceConfig,
+        ImmichUserConfig,
+        LivePhotoOptions,
+        RootConfig,
+    )
+    from backend.database import Database
+    from backend.external_source import VolumeBackend, scan_external_candidates
+    from backend.immich_client import classify_internal_candidates
+    from backend.scan_manager import ScanManager
+
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    old_400d = (now - timedelta(days=400)).isoformat()
+    recent_20d = (now - timedelta(days=20)).isoformat()
+
+    # 1. Internal: policy='keep' must protect Live Photo even if old enough
+    keep_prof = ConversionProfile(id="keep_p", name="Keep", live_photo=LivePhotoOptions(policy="keep"))
+    u = ImmichUserConfig(id="u1", name="Alice", server_url="http://immich.local:2283", api_key="k1")
+    live_assets = [
+        {
+            "id": "still-keep",
+            "type": "IMAGE",
+            "isExternal": False,
+            "isTrashed": False,
+            "originalFileName": "IMG_1.JPG",
+            "localDateTime": old_400d,
+            "livePhotoVideoId": "mov-keep",
+            "exifInfo": {"fileSizeInByte": 2_000_000},
+        },
+        {
+            "id": "mov-keep",
+            "type": "VIDEO",
+            "isExternal": False,
+            "isTrashed": False,
+            "originalFileName": "IMG_1.MOV",
+            "localDateTime": old_400d,
+            "exifInfo": {"fileSizeInByte": 3_000_000},
+        },
+    ]
+    assert classify_internal_candidates(live_assets, u, 365, keep_prof, now=now) == []
+
+    # 2. External: policy='keep' skips verified Live Photo .mov
+    ext_dir = tmp_path / "ext_keep"
+    ext_dir.mkdir()
+    (ext_dir / "IMG_2.HEIC").write_bytes(b"heic")
+    (ext_dir / "IMG_2.MOV").write_bytes(b"mov")
+    ext_cfg = ExternalSourceConfig(name="Vol", source_type="volume", volume_path=str(ext_dir))
+    with patch("backend.external_source.probe_video_duration", return_value=2.5):
+        cands_keep = scan_external_candidates(
+            ext_cfg, 365, keep_prof, tmp_path / "t", now_ts=(now - timedelta(days=0)).timestamp()
+        )
+    assert cands_keep == []
+
+    # 3. Background ScanManager enforces per-instance conversion_age_days and profile_override
+    prof_custom = ConversionProfile(
+        id="inst1_custom",
+        name="Inst1 Custom",
+        conversion_age_days=10,
+        live_photo=LivePhotoOptions(policy="keep"),
+    )
+    inst1 = ImmichInstanceConfig(
+        id="inst1",
+        name="FastInst",
+        server_url="http://127.0.0.1:2283",
+        profile_override=prof_custom,
+        users=[ImmichUserConfig(id="u1", name="Alice", api_key="k1")],
+    )
+    cfg = RootConfig(immich_instances=[inst1])
+    emitted: list[dict] = []
+
+    async def _emit(msg: dict) -> None:
+        emitted.append(msg)
+
+    mgr = ScanManager(emit_cb=_emit)
+    mock_assets = [
+        {
+            "id": "a20",
+            "type": "IMAGE",
+            "isExternal": False,
+            "isTrashed": False,
+            "originalFileName": "P20.JPG",
+            "localDateTime": recent_20d,
+            "exifInfo": {"fileSizeInByte": 1_500_000},
+        }
+    ]
+    with patch("backend.scan_manager.ImmichClient.search_internal_assets", new=AsyncMock(return_value=mock_assets)):
+        started, _ = await mgr.start_internal(cfg, instance_id="inst1")
+        assert started is True
+        task = mgr._tasks["internal"]
+        await task
+    st = mgr.get_all_states()["internal"]
+    assert st["status"] == "completed"
+    assert st["count"] == 1
+    assert st["candidates"][0]["id"] == "a20"
+    assert emitted
+
+    # 4. DB is_already_processed isolates identical relative paths across shares
+    db = Database(tmp_path / "test.db")
+    j_id = db.create_job("external", "ShareA", "immichslim_default", False, 1)
+    db.record_asset(
+        {
+            "job_id": j_id,
+            "mode": "external",
+            "action_type": "photo_convert",
+            "user_or_share": "ShareA",
+            "original_path": "2024/IMG_001.JPG",
+            "status": "success",
+            "dry_run": False,
+        }
+    )
+    assert db.is_already_processed("external", original_path="2024/IMG_001.JPG", action_type="photo_convert", user_or_share="ShareA") is True
+    assert db.is_already_processed("external", original_path="2024/IMG_001.JPG", action_type="photo_convert", user_or_share="ShareB") is False
+    db.close()
+
+    # 5. VolumeBackend.delete_from_mirror_trash removes trashed file only
+    live_file = ext_dir / "IMG_2.HEIC"
+    trash_file = ext_dir / "_ImmichSlim_Trash" / "old.jpg"
+    trash_file.parent.mkdir(parents=True)
+    trash_file.write_bytes(b"old")
+    vb = VolumeBackend(ext_dir)
+    vb.delete_from_mirror_trash("old.jpg")
+    assert not trash_file.exists()
+    assert live_file.exists()

@@ -239,6 +239,7 @@ class Database:
         original_id: str = "",
         original_path: str = "",
         action_type: str = "",
+        user_or_share: str = "",
     ) -> bool:
         """Check if a real (non-dry-run) run already succeeded for this asset."""
         with self._lock:
@@ -255,15 +256,26 @@ class Database:
                 if row:
                     return True
             if original_path:
-                row = self._conn.execute(
-                    """
-                    SELECT 1 FROM asset_history
-                    WHERE mode = ? AND original_path = ? AND action_type = ?
-                      AND status = 'success' AND dry_run = 0 AND undone = 0
-                    LIMIT 1
-                    """,
-                    (mode, original_path, action_type),
-                ).fetchone()
+                if user_or_share:
+                    row = self._conn.execute(
+                        """
+                        SELECT 1 FROM asset_history
+                        WHERE mode = ? AND user_or_share = ? AND original_path = ? AND action_type = ?
+                          AND status = 'success' AND dry_run = 0 AND undone = 0
+                        LIMIT 1
+                        """,
+                        (mode, user_or_share, original_path, action_type),
+                    ).fetchone()
+                else:
+                    row = self._conn.execute(
+                        """
+                        SELECT 1 FROM asset_history
+                        WHERE mode = ? AND original_path = ? AND action_type = ?
+                          AND status = 'success' AND dry_run = 0 AND undone = 0
+                        LIMIT 1
+                        """,
+                        (mode, original_path, action_type),
+                    ).fetchone()
                 if row:
                     return True
         return False

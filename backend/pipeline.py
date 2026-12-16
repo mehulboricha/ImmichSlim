@@ -271,11 +271,18 @@ class PipelineManager:
             url, key, _label = creds
             return await ImmichClient(url, key).get_queued_job_count()
 
+        paused_scopes: set[str] = set()
+
         def _make_load_cb(threshold: float, label: str = ""):
             prefix = f"[{label}] " if label else ""
+            scope_key = label or "__default__"
 
             async def _cb(is_paused: bool, reading: LoadReading) -> None:
-                self.state.paused_by_load = is_paused
+                if is_paused:
+                    paused_scopes.add(scope_key)
+                else:
+                    paused_scopes.discard(scope_key)
+                self.state.paused_by_load = bool(paused_scopes)
                 if is_paused:
                     reason = reading.error or f"{reading.load_1m} >= {threshold}"
                     await self.log("warn", f"{prefix}Paused — Waiting for Server Load ({reason})")
@@ -332,6 +339,7 @@ class PipelineManager:
                     original_id=item.get("id", "") if mode == "internal" else "",
                     original_path=item.get("original_path", ""),
                     action_type=action_type,
+                    user_or_share=item.get("user_name") or item.get("source_name") or "",
                 ):
                     self.state.processed += 1
                     self.state.skipped += 1

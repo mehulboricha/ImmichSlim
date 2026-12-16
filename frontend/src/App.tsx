@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { api, setUnauthorizedHandler } from './api/client';
 import { DashboardTab } from './components/DashboardTab';
 import { ExternalLibraryTab } from './components/ExternalLibraryTab';
+import { ExternalTrashTab } from './components/ExternalTrashTab';
 import { HistoryTab } from './components/HistoryTab';
 import { InternalLibraryTab } from './components/InternalLibraryTab';
+import { InternalTrashTab } from './components/InternalTrashTab';
 import { LiveStripConfirmModal } from './components/LiveStripConfirmModal';
 import { LoginScreen } from './components/LoginScreen';
 import { MetadataInspectorTab } from './components/MetadataInspectorTab';
@@ -19,9 +21,31 @@ import type {
   LoadReading,
   PipelineState,
   RootConfig,
+  ScanState,
   TabId,
   TempStats,
 } from './types';
+
+const makeDefaultScanState = (mode: 'internal' | 'external'): ScanState => ({
+  mode,
+  status: 'idle',
+  running: false,
+  scan_id: '',
+  started_at: '',
+  finished_at: '',
+  params: {},
+  total_targets: 0,
+  completed_targets: 0,
+  current_target: '',
+  message: '',
+  candidates: [],
+  count: 0,
+  total_bytes: 0,
+  live_mov_reclaimable_bytes: 0,
+  live_verified_count: 0,
+  live_warning_count: 0,
+  errors: [],
+});
 
 const DEFAULT_LOAD: LoadReading = {
   load_1m: null,
@@ -62,12 +86,26 @@ const DEFAULT_PIPELINE: PipelineState = {
 const TAB_ORDER: TabId[] = [
   'dashboard',
   'internal',
+  'internal_trash',
   'external',
+  'external_trash',
   'studio',
   'inspector',
   'settings',
   'history',
 ];
+
+const TAB_LABELS: Record<TabId, string> = {
+  dashboard: 'Dashboard',
+  internal: 'Internal Library',
+  internal_trash: 'Internal Trash',
+  external: 'External Library',
+  external_trash: 'External Trash',
+  studio: 'Processing Studio',
+  inspector: 'Inspector',
+  settings: 'Settings',
+  history: 'History',
+};
 
 const SETTINGS_SUBTABS = [
   'profiles',
@@ -80,6 +118,12 @@ const SETTINGS_SUBTABS = [
 
 function parseRoute(pathname: string): { tab: TabId; subTab: string } {
   const parts = pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  if (parts[0] === 'internal' && parts[1] === 'trash') {
+    return { tab: 'internal_trash', subTab: 'profiles' };
+  }
+  if (parts[0] === 'external' && parts[1] === 'trash') {
+    return { tab: 'external_trash', subTab: 'profiles' };
+  }
   const first = parts[0] as TabId | undefined;
   const tab: TabId = first && TAB_ORDER.includes(first) ? first : 'dashboard';
   const rawSub = parts[1];
@@ -94,6 +138,12 @@ function parseRoute(pathname: string): { tab: TabId; subTab: string } {
 function buildRoutePath(tab: TabId, subTab: string): string {
   if (tab === 'settings') {
     return `/settings/${subTab || 'profiles'}`;
+  }
+  if (tab === 'internal_trash') {
+    return '/internal/trash';
+  }
+  if (tab === 'external_trash') {
+    return '/external/trash';
   }
   return `/${tab}`;
 }
@@ -156,6 +206,19 @@ export default function App() {
   const [logs, setLogs] = useState<{ ts: string; level: string; message: string }[]>([]);
   const [loadSamples, setLoadSamples] = useState<any[]>([]);
   const [jobs, setJobs] = useState<any[]>([]);
+  const [scanStates, setScanStates] = useState<{ internal: ScanState; external: ScanState }>({
+    internal: makeDefaultScanState('internal'),
+    external: makeDefaultScanState('external'),
+  });
+  const [internalInstance, setInternalInstance] = useState('all');
+  const [internalUser, setInternalUser] = useState('all');
+  const [internalMediaFilter, setInternalMediaFilter] = useState('all');
+  const [internalSelectedIds, setInternalSelectedIds] = useState<Set<string>>(new Set());
+
+  const [externalSourceId, setExternalSourceId] = useState('all');
+  const [externalMediaFilter, setExternalMediaFilter] = useState('all');
+  const [externalSelectedIds, setExternalSelectedIds] = useState<Set<string>>(new Set());
+
   const [visualTarget, setVisualTarget] = useState<{ item: CandidateItem; profileId: string } | null>(null);
   const [liveConfirmAction, setLiveConfirmAction] = useState<(() => void) | null>(null);
 
@@ -172,13 +235,14 @@ export default function App() {
   const loadAll = useCallback(async () => {
     if (!authStatus?.authenticated) return;
     try {
-      const [cfgRes, preRes, dashRes, histRes, loadRes, jobsRes] = await Promise.all([
+      const [cfgRes, preRes, dashRes, histRes, loadRes, jobsRes, scanRes] = await Promise.all([
         api.getConfig(),
         api.getPreflight(),
         api.getDashboardStats(),
         api.getHistory({ limit: '300' }),
         api.getLoadStatus(),
         api.listJobs(25),
+        api.getScanStatus(),
       ]);
       setConfig(cfgRes.config);
       setProfiles(cfgRes.profiles);
@@ -187,6 +251,9 @@ export default function App() {
       setHistory(histRes);
       setJobs(jobsRes || []);
       setLoadSamples(loadRes.samples || []);
+      if (scanRes?.internal && scanRes?.external) {
+        setScanStates(scanRes);
+      }
       setPipeline((p) => ({
         ...p,
         temp: dashRes.temp || DEFAULT_TEMP,
@@ -214,6 +281,10 @@ export default function App() {
           if (!msg.data.running && msg.data.processed > 0) {
             api.getDashboardStats().then(setStats).catch(() => {});
             api.getHistory({ limit: '300' }).then(setHistory).catch(() => {});
+          }
+        } else if (msg.type === 'scan_state') {
+          if (msg.data?.internal && msg.data?.external) {
+            setScanStates(msg.data);
           }
         } else if (msg.type === 'log') {
           setLogs((prev) => [...prev.slice(-300), msg.data]);
@@ -356,6 +427,8 @@ export default function App() {
           activeTab={activeTab}
           onSelect={setActiveTab}
           pipelineRunning={pipeline.running}
+          internalScanRunning={scanStates.internal.running}
+          externalScanRunning={scanStates.external.running}
         />
 
         <main className="flex-1 p-5 md:p-7 overflow-y-auto max-w-[1600px] w-full mx-auto">
@@ -365,11 +438,11 @@ export default function App() {
               <button
                 key={t}
                 onClick={() => setActiveTab(t)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium capitalize whitespace-nowrap ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap ${
                   activeTab === t ? 'bg-indigo-600 text-white' : 'bg-slate-900 text-slate-400'
                 }`}
               >
-                {t}
+                {TAB_LABELS[t]}
               </button>
             ))}
           </div>
@@ -385,6 +458,31 @@ export default function App() {
               activeProfileId={config.app.active_profile_id}
               globalAgeDays={config.performance.global_age_days}
               dryRun={config.app.dry_run}
+              scanState={scanStates.internal}
+              selectedInstance={internalInstance}
+              onSelectInstance={setInternalInstance}
+              selectedUser={internalUser}
+              onSelectUser={setInternalUser}
+              mediaFilter={internalMediaFilter}
+              onSelectMediaFilter={setInternalMediaFilter}
+              selectedIds={internalSelectedIds}
+              onChangeSelectedIds={setInternalSelectedIds}
+              onStartScan={async () => {
+                setInternalSelectedIds(new Set());
+                const res = await api.startInternalScan({
+                  instance_id: internalInstance,
+                  user_id: internalUser,
+                  media_filter: internalMediaFilter,
+                  profile_id: '__instance__',
+                });
+                if (res?.scan) {
+                  setScanStates((prev) => ({ ...prev, internal: res.scan }));
+                }
+              }}
+              onCancelScan={async () => {
+                const res = await api.cancelScan('internal');
+                if (res?.scans) setScanStates(res.scans);
+              }}
               onStartJob={(opts) => handleStartJob('internal', opts)}
               onRequireLiveConfirm={(cb) => setLiveConfirmAction(() => cb)}
               onVisualCompare={(item, profileId) => {
@@ -392,6 +490,10 @@ export default function App() {
                 setActiveTab('inspector');
               }}
             />
+          )}
+
+          {activeTab === 'internal_trash' && (
+            <InternalTrashTab instances={config.immich_instances || []} />
           )}
 
           {activeTab === 'external' && (
@@ -402,19 +504,27 @@ export default function App() {
               activeProfileId={config.app.active_profile_id}
               globalAgeDays={config.performance.global_age_days}
               dryRun={config.app.dry_run}
-              onToggleExclusion={async (sourceId, folderName) => {
-                const updatedSources = config.external_sources.map((s) => {
-                  if (s.id !== sourceId) return s;
-                  const exists = s.exclusions.includes(folderName);
-                  return {
-                    ...s,
-                    exclusions: exists
-                      ? s.exclusions.filter((x) => x !== folderName)
-                      : [...s.exclusions, folderName],
-                  };
+              scanState={scanStates.external}
+              selectedSourceId={externalSourceId}
+              onSelectSourceId={setExternalSourceId}
+              mediaFilter={externalMediaFilter}
+              onSelectMediaFilter={setExternalMediaFilter}
+              selectedIds={externalSelectedIds}
+              onChangeSelectedIds={setExternalSelectedIds}
+              onStartScan={async () => {
+                setExternalSelectedIds(new Set());
+                const res = await api.startExternalScan({
+                  source_id: externalSourceId || 'all',
+                  media_filter: externalMediaFilter,
+                  profile_id: '__instance__',
                 });
-                const saved = await api.saveConfig({ ...config, external_sources: updatedSources });
-                setConfig(saved.config);
+                if (res?.scan) {
+                  setScanStates((prev) => ({ ...prev, external: res.scan }));
+                }
+              }}
+              onCancelScan={async () => {
+                const res = await api.cancelScan('external');
+                if (res?.scans) setScanStates(res.scans);
               }}
               onStartJob={(opts) => handleStartJob('external', opts)}
               onRequireLiveConfirm={(cb) => setLiveConfirmAction(() => cb)}
@@ -422,6 +532,13 @@ export default function App() {
                 setVisualTarget({ item, profileId });
                 setActiveTab('inspector');
               }}
+            />
+          )}
+
+          {activeTab === 'external_trash' && (
+            <ExternalTrashTab
+              sources={config.external_sources}
+              instances={config.immich_instances || []}
             />
           )}
 
@@ -475,25 +592,29 @@ export default function App() {
                 const firstMode = failed[0].mode === 'external' ? 'external' : 'internal';
                 const retryItems: CandidateItem[] = failed
                   .filter((f) => f.mode === firstMode)
-                  .map((f) => ({
-                    id: f.original_id || f.original_path,
-                    mode: firstMode,
-                    user_id: allUsers.find((u) => u.name === f.user_or_share)?.id,
-                    user_name: f.user_or_share,
-                    source_id: config.external_sources.find((s) => s.name === f.user_or_share)?.id,
-                    source_name: f.user_or_share,
-                    filename: f.original_path.split('/').pop() || f.original_path,
-                    original_path: f.original_path,
-                    media_type: f.action_type === 'video_convert' ? 'video' : 'photo',
-                    age_days: 999,
-                    size_bytes: f.original_size,
-                    is_live_photo: f.action_type === 'live_photo_strip',
-                    eligible_live_strip: f.action_type === 'live_photo_strip',
-                    eligible_convert: f.action_type !== 'live_photo_strip',
-                  }));
+                  .map((f) => {
+                    const matchedUser = allUsers.find((u) => u.name === f.user_or_share);
+                    return {
+                      id: f.original_id || f.original_path,
+                      mode: firstMode,
+                      user_id: matchedUser?.id,
+                      user_name: f.user_or_share,
+                      instance_id: matchedUser?.instance_id,
+                      source_id: config.external_sources.find((s) => s.name === f.user_or_share)?.id,
+                      source_name: f.user_or_share,
+                      filename: f.original_path.split('/').pop() || f.original_path,
+                      original_path: f.original_path,
+                      media_type: f.action_type === 'video_convert' ? 'video' : 'photo',
+                      age_days: 999,
+                      size_bytes: f.original_size,
+                      is_live_photo: f.action_type === 'live_photo_strip',
+                      eligible_live_strip: f.action_type === 'live_photo_strip',
+                      eligible_convert: f.action_type !== 'live_photo_strip',
+                    };
+                  });
                 await handleStartJob(firstMode, {
                   items: retryItems,
-                  profileId: config.app.active_profile_id,
+                  profileId: '__instance__',
                   dryRun: config.app.dry_run,
                   stripLiveOnly: false,
                 });

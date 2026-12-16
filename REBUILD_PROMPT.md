@@ -40,6 +40,7 @@ ImmichSlim/
 │   ├── pipeline.py                   # Multi-worker asyncio/ThreadPool orchestrator, 9-stage stepper, Undo Job rollback, WebSocket event broadcast, Dry-Run report, pause/resume/stop, webhook notifications
 │   ├── power_guard.py                # macOS caffeinate sleep prevention and pmset low-battery pause guard
 │   ├── preflight.py                  # System health & dependency pre-flight checker
+│   ├── scan_manager.py               # Background Internal/External scan coordinator with WebSocket streaming & cancel support
 │   ├── scheduler.py                  # macOS launchd .plist & cron schedule generator
 │   └── main.py                       # FastAPI + Uvicorn app, lifespan .temp sweep/wipe, REST API, WS /ws/events, SPA serving
 ├── frontend/
@@ -50,10 +51,12 @@ ImmichSlim/
 │       ├── api/client.ts
 │       └── components/
 │           ├── TopBar.tsx            # Live Server Load Gauge, active Profile & Encoder badge, .temp/ pill, global Dry-Run toggle
-│           ├── Sidebar.tsx           # 7-tab navigation with keyboard shortcuts 1-7
+│           ├── Sidebar.tsx           # Sidebar navigation with nested Internal Trash (/internal/trash) and External Trash (/external/trash) submenus
 │           ├── DashboardTab.tsx      # KPI cards, breakdowns (by user/mode/action), Smart Savings Estimator, System Pre-Flight Health
 │           ├── InternalLibraryTab.tsx
+│           ├── InternalTrashTab.tsx  # Dedicated Immich Trash viewer, restore, permanent delete, and empty actions
 │           ├── ExternalLibraryTab.tsx
+│           ├── ExternalTrashTab.tsx  # Dedicated _ImmichSlim_Trash viewer, restore, selective delete, and purge/empty actions
 │           ├── ProcessingStudioTab.tsx
 │           ├── MetadataInspectorTab.tsx
 │           ├── SettingsTab.tsx
@@ -136,7 +139,9 @@ ImmichSlim/
 
 ### Mode 1: Internal Library (`backend/immich_client.py`)
 - Multi-instance & multi-user architecture (`ImmichInstanceConfig` -> nested `ImmichUserConfig` with `id`, `name`, `user_type`: `admin` | `standard`, `api_key`, `enabled`), inheriting the instance's `server_url`, per-instance `active_profile_id` / `profile_override`, per-instance `LoadGuardConfig`, and linked `ExternalSourceConfig` shares (`immich_instance_id`). Legacy flat `immich_users` + global `load_guard` configs auto-migrate on load into `immich_instances`.
-- Queries `POST /api/search/metadata` with `isExternal: false` and enforces `is_internal_asset()` client-side (`isExternal`, `isTrashed`, `isOffline` excluded).
+- Queries `POST /api/search/metadata` with `isExternal: false` and enforces `is_internal_asset()` client-side (`isExternal`, `isTrashed`, `isOffline` excluded); scans execute asynchronously on the server via `ScanManager` (`/api/internal/scan/start`, `/api/scan/status`, `/api/scan/cancel/internal`) and continue in the background across page navigation and reloads.
+- Strictly enforces each instance's `live_photo.policy` (`keep` protects Live Photos from both `.mov` stripping and still conversion; `strip` enables Live Photo `.mov` unlink+trash per `age_mode`).
+- Dedicated **Internal Trash** view (`/internal/trash`) lists trashed internal assets (`POST /api/search/metadata` with `isTrashed: true`), supports per-user restore (`POST /api/internal/restore-trash`), permanent delete (`DELETE /api/assets` with `force: true`), and empty trash (`POST /api/trash/empty`).
 - Independent Live Photo age evaluation via `resolve_live_photo_age_days(global_age_days, live_opts)` supporting `same_as_global`, `immediate` (0 days), and `custom_days`.
 - API-Safe Live Photo Strip: `PUT /api/assets/{still_id}` with `{"livePhotoVideoId": null}`, followed by `DELETE /api/assets` with `{"ids": [live_video_id], "force": false}`.
 - Standard asset replacement: downloads original to `./.temp`, converts, verifies, checks Server Load Guard, uploads via `POST /api/assets`, copies Albums (`GET /api/albums?assetId=...` -> `PUT /api/albums/{id}/assets`), Favorites, Archive (`visibility: "archive"`), Description, moves original to Immich Trash (`force: false`), and cleans `./.temp`.
@@ -154,7 +159,10 @@ ImmichSlim/
   1. Same-folder case-insensitive base filename pairing with `.heic/.heif/.jpg/.jpeg`.
   2. `ffprobe` duration strictly `<= external_max_duration_sec` (default `5.0s`, range `2.0s–15.0s`).
   - If paired still exists but duration > limit: DO NOT strip; surface safety warning (`Skipped Live Strip: Duration Xs > Ys limit — treated as standalone video`) and evaluate under standard video rules.
-- Default trash mode moves originals and stripped `.mov` companions to mirror-structured `_ImmichSlim_Trash` (optional `direct_delete`).
+- Dedicated **External Trash** view (`/external/trash`) manages `_ImmichSlim_Trash` across all or selected external sources (`/api/external/trash`, `/api/external/trash/restore`, `/api/external/trash/delete`, `/api/external/trash/purge`).
+- SMB backend (`SmbBackend`, `list_smb_shares`, `browse_smb_directory`) disables forced encryption/signing/secure-negotiate while retrying `negotiate`/`ntlm` + `require_signing` combinations and minimal directory ACL flags (`FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES`), normalizing `smb://` hosts and `/` -> `\` UNC separators in both `smb_base_path` and `rel_path`.
+- Interactive Folder / SMB Share Picker modal (`FolderPickerModal`) + macOS native Finder chooser (`POST /api/external/pick-folder`).
+- Background External scan runs asynchronously via `ScanManager` (`/api/external/scan/start`) while folder browsing/exclusions stay inside Settings.
 - Optional post-batch `POST /api/libraries/{id}/scan` after Load Guard check.
 
 ---
@@ -173,7 +181,7 @@ ImmichSlim/
 - Default credentials: username `ImmichSlim`, password `ImmichSlim` (auto-hashed via PBKDF2-HMAC-SHA256 with random 16-byte salt on first `ConfigManager.load()`, stored in `./data/config.yaml`, with `session_secret` auto-generated).
 - All `/api/*` routes (except `/api/health`, `/api/auth/status`, `/api/auth/login`, `/api/auth/logout`) and `/ws/events` WebSocket require an active `immichslim_session` HttpOnly cookie or `Authorization: Bearer` token when `auth.enabled` is `True`.
 - `POST /api/auth/change-credentials` rotates username/password, clears `is_default_password`, and refreshes the session cookie. `password_hash` and `session_secret` are always masked in `GET /api/config`.
-- Frontend uses clean History API per-page URLs (`/dashboard`, `/internal`, `/external`, `/studio`, `/inspector`, `/settings/<subtab>`, `/history`) paired with FastAPI SPA fallback so browser refresh and Back/Forward navigation preserve the active view.
+- Frontend uses clean History API per-page URLs (`/dashboard`, `/internal`, `/internal/trash`, `/external`, `/external/trash`, `/studio`, `/inspector`, `/settings/<subtab>`, `/history`) paired with FastAPI SPA fallback so browser refresh and Back/Forward navigation preserve the active view.
 
 ---
 

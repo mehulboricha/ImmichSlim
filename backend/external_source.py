@@ -50,6 +50,7 @@ class StorageBackend(Protocol):
     def restore_from_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str: ...
     def list_mirror_trash(self, trash_folder: str = "_ImmichSlim_Trash") -> list[dict[str, Any]]: ...
     def purge_mirror_trash(self, older_than_days: int | None = None, trash_folder: str = "_ImmichSlim_Trash") -> dict[str, Any]: ...
+    def delete_from_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> None: ...
     def delete_file(self, rel_path: str) -> None: ...
 
 
@@ -215,6 +216,11 @@ class VolumeBackend:
                     fp.unlink(missing_ok=True)
                     deleted += 1
         return {"deleted_files": deleted, "freed_bytes": freed}
+
+    def delete_from_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> None:
+        clean_rel = rel_path[len(trash_folder) + 1 :] if rel_path.startswith(f"{trash_folder}/") else rel_path
+        target = self._resolve_rel(str(Path(trash_folder) / clean_rel))
+        target.unlink(missing_ok=True)
 
     def delete_file(self, rel_path: str) -> None:
         self._resolve_rel(rel_path).unlink(missing_ok=True)
@@ -598,9 +604,14 @@ class SmbBackend:
                 freed += int(item["size_bytes"])
         return {"deleted_files": deleted, "freed_bytes": freed}
 
+    def delete_from_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> None:
+        clean_rel = rel_path[len(trash_folder) + 1 :] if rel_path.startswith(f"{trash_folder}/") else rel_path
+        target_unc = self._unc(posixpath.join(trash_folder, clean_rel))
+        self._with_smb_retry(lambda sc, c, u=target_unc: sc.remove(u, connection_cache=c))
+
     def delete_file(self, rel_path: str) -> None:
         target_unc = self._unc(rel_path)
-        self._with_smb_retry(lambda sc, c: sc.remove(target_unc, connection_cache=c))
+        self._with_smb_retry(lambda sc, c, u=target_unc: sc.remove(u, connection_cache=c))
 
 
 def get_storage_backend(cfg: ExternalSourceConfig) -> StorageBackend:
@@ -1098,7 +1109,7 @@ def scan_external_candidates(
         # For SMB, download only into ./.temp inside isolated folder and clean up immediately
         probe_dir = temp_dir / "_probe_mov"
         probe_dir.mkdir(parents=True, exist_ok=True)
-        tmp_mov = probe_dir / mov_entry.name
+        tmp_mov = probe_dir / f"{uuid.uuid4().hex[:8]}_{mov_entry.name}"
         try:
             backend.copy_to_temp(mov_entry.rel_path, tmp_mov)
             return probe_video_duration(tmp_mov)
@@ -1168,7 +1179,7 @@ def scan_external_candidates(
             continue
 
         if is_android_motion:
-            eligible_live_strip = age_days >= live_age_threshold
+            eligible_live_strip = (profile.live_photo.policy == "strip") and (age_days >= live_age_threshold)
             skip_reason = evaluate_profile_skip_reason(entry.name, media_kind, profile)
             eligible_convert = (age_days >= global_age_days) and (skip_reason is None)
             if not eligible_live_strip and not eligible_convert:
@@ -1198,8 +1209,10 @@ def scan_external_candidates(
             continue
 
         if live_info["is_verified_live_photo"]:
-            eligible_live_strip = age_days >= live_age_threshold
-            if not eligible_live_strip and profile.live_photo.policy != "compress_mov":
+            eligible_live_strip = (profile.live_photo.policy == "strip") and (age_days >= live_age_threshold)
+            if not eligible_live_strip and not (
+                profile.live_photo.policy == "compress_mov" and age_days >= live_age_threshold
+            ):
                 continue
             candidates.append(
                 {

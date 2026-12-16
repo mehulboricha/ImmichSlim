@@ -1,16 +1,21 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   FolderOpen,
-  FolderTree,
   Play,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
+  XCircle,
 } from 'lucide-react';
-import { api, formatBytes } from '../api/client';
-import type { CandidateItem, ConversionProfile, ExternalSourceConfig, ImmichInstanceConfig } from '../types';
+import { formatBytes } from '../api/client';
+import type {
+  CandidateItem,
+  ConversionProfile,
+  ExternalSourceConfig,
+  ImmichInstanceConfig,
+  ScanState,
+} from '../types';
 
 interface ExternalLibraryTabProps {
   sources: ExternalSourceConfig[];
@@ -19,7 +24,15 @@ interface ExternalLibraryTabProps {
   activeProfileId: string;
   globalAgeDays: number;
   dryRun: boolean;
-  onToggleExclusion: (sourceId: string, folderName: string) => void;
+  scanState: ScanState;
+  selectedSourceId: string;
+  onSelectSourceId: (id: string) => void;
+  mediaFilter: string;
+  onSelectMediaFilter: (f: string) => void;
+  selectedIds: Set<string>;
+  onChangeSelectedIds: React.Dispatch<React.SetStateAction<Set<string>>>;
+  onStartScan: () => void;
+  onCancelScan: () => void;
   onStartJob: (opts: {
     items: CandidateItem[];
     profileId: string;
@@ -39,25 +52,26 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
   activeProfileId,
   globalAgeDays,
   dryRun,
-  onToggleExclusion,
+  scanState,
+  selectedSourceId,
+  onSelectSourceId,
+  mediaFilter,
+  onSelectMediaFilter,
+  selectedIds,
+  onChangeSelectedIds,
+  onStartScan,
+  onCancelScan,
   onStartJob,
   onRequireLiveConfirm,
   onVisualCompare,
 }) => {
-  const [selectedSourceId, setSelectedSourceId] = useState(sources[0]?.id || 'all');
-  const [mediaFilter, setMediaFilter] = useState('all');
-  const [tree, setTree] = useState<any[]>([]);
-  const [candidates, setCandidates] = useState<CandidateItem[]>([]);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [loading, setLoading] = useState(false);
-  const [errors, setErrors] = useState<any[]>([]);
-  const [trashOpen, setTrashOpen] = useState(false);
-  const [trashItems, setTrashItems] = useState<any[]>([]);
-  const [trashBytes, setTrashBytes] = useState(0);
-  const [trashMsg, setTrashMsg] = useState('');
+  const loading = scanState.running;
+  const candidates = scanState.candidates || [];
+  const errors = scanState.errors || [];
 
   const activeSource = sources.find((s) => s.id === selectedSourceId) || sources[0];
   const effectiveProfileId = '__instance__';
+  const itemKey = (c: CandidateItem) => `${c.source_id || 'ext'}::${c.id}`;
 
   const getItemProfile = (c?: CandidateItem): ConversionProfile | undefined => {
     const src = c ? sources.find((s) => s.id === c.source_id) : activeSource;
@@ -72,50 +86,8 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
     return profiles.find((p) => p.id === (src?.active_profile_id || activeProfileId)) || profiles[0];
   };
 
-  const loadTrash = async () => {
-    if (!activeSource) return;
-    setTrashMsg('');
-    try {
-      const res = await api.listExternalTrash(activeSource.id);
-      setTrashItems(res.items || []);
-      setTrashBytes(res.total_bytes || 0);
-      setTrashOpen(true);
-    } catch (err: any) {
-      setTrashMsg(`Failed to read _ImmichSlim_Trash: ${err.message}`);
-    }
-  };
-
-  const handleLoadTree = async () => {
-    if (!activeSource) return;
-    try {
-      const nodes = await api.getExternalTree(activeSource.id);
-      setTree(nodes || []);
-    } catch (err: any) {
-      setErrors([{ source: activeSource.name, error: err.message }]);
-    }
-  };
-
-  const handleScan = async () => {
-    setLoading(true);
-    setErrors([]);
-    try {
-      const res = await api.scanExternal({
-        source_id: selectedSourceId || 'all',
-        media_filter: mediaFilter,
-        profile_id: effectiveProfileId,
-      });
-      setCandidates(res.candidates || []);
-      setErrors(res.errors || []);
-      setSelectedIds(new Set());
-    } catch (err: any) {
-      setErrors([{ source: 'Scan', error: err.message }]);
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const selectedItems =
-    selectedIds.size > 0 ? candidates.filter((c) => selectedIds.has(c.id)) : candidates;
+    selectedIds.size > 0 ? candidates.filter((c) => selectedIds.has(itemKey(c))) : candidates;
 
   const triggerRun = (runDry: boolean, stripLiveOnly: boolean) => {
     if (selectedItems.length === 0) return;
@@ -157,7 +129,7 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
         <div className="flex items-center gap-2 flex-wrap">
           <select
             value={selectedSourceId}
-            onChange={(e) => setSelectedSourceId(e.target.value)}
+            onChange={(e) => onSelectSourceId(e.target.value)}
             className="input-field w-auto py-1.5 text-xs"
           >
             <option value="all">All Enabled Sources ({sources.filter((s) => s.enabled).length})</option>
@@ -172,20 +144,34 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
             })}
           </select>
 
-          <button onClick={handleLoadTree} className="btn-secondary">
-            <FolderTree className="w-3.5 h-3.5" /> Browse Folders
-          </button>
+          {loading && (
+            <button onClick={onCancelScan} className="btn-secondary text-rose-300 border-rose-500/30">
+              <XCircle className="w-3.5 h-3.5" /> Cancel Scan
+            </button>
+          )}
 
-          <button onClick={loadTrash} disabled={!activeSource} className="btn-secondary">
-            Review _ImmichSlim_Trash
-          </button>
-
-          <button onClick={handleScan} disabled={loading} className="btn-primary">
+          <button onClick={onStartScan} disabled={loading} className="btn-primary">
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            {loading ? 'Scanning...' : 'Scan External Source'}
+            {loading ? 'Scanning in Background...' : 'Scan External Source'}
           </button>
         </div>
       </div>
+
+      {loading && (
+        <div className="p-3.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-xs text-cyan-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <RefreshCw className="w-4 h-4 animate-spin text-cyan-400 shrink-0" />
+            <span>
+              {scanState.message || 'Scanning external sources in background...'} (continues even if you switch pages)
+            </span>
+          </div>
+          {scanState.total_targets > 0 && (
+            <span className="font-mono text-[11px] text-cyan-300">
+              {scanState.completed_targets}/{scanState.total_targets} sources · {candidates.length} found
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Media Type Filter */}
       <div className="glass-card p-4">
@@ -199,7 +185,7 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
             ].map((m) => (
               <button
                 key={m.id}
-                onClick={() => setMediaFilter(m.id)}
+                onClick={() => onSelectMediaFilter(m.id)}
                 className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
                   mediaFilter === m.id ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'
                 }`}
@@ -214,100 +200,8 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
         </div>
       </div>
 
-      {/* Interactive Folder Tree with Exclusion Toggles */}
-      {tree.length > 0 && activeSource && (
-        <div className="glass-card p-4 space-y-2">
-          <div className="text-xs font-semibold text-slate-300">
-            Folder Tree ({activeSource.name}) — click a folder badge to toggle exclusion
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {tree.map((node) => {
-              const excluded = activeSource.exclusions.includes(node.name);
-              return (
-                <button
-                  key={node.rel_path}
-                  onClick={() => onToggleExclusion(activeSource.id, node.name)}
-                  className={`px-2.5 py-1 rounded-lg border text-xs transition ${
-                    excluded
-                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-300 line-through'
-                      : 'bg-slate-800/80 border-slate-700 text-slate-200 hover:border-indigo-500/50'
-                  }`}
-                >
-                  {node.name} {excluded ? '(Excluded)' : ''}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {trashOpen && activeSource && (
-        <div className="glass-card p-4 space-y-3 border-amber-500/30">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div>
-              <strong className="text-white">_ImmichSlim_Trash Manager ({activeSource.name})</strong> ·{' '}
-              <span className="text-amber-300">
-                {trashItems.length} files · {formatBytes(trashBytes)}
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={async () => {
-                  const res = await api.purgeExternalTrash(activeSource.id, 30);
-                  setTrashMsg(`Purged ${res.deleted_files} files older than 30 days (${formatBytes(res.freed_bytes)} freed)`);
-                  await loadTrash();
-                }}
-                className="btn-secondary text-amber-300 py-1 px-2.5 text-xs"
-              >
-                Purge &gt; 30 Days
-              </button>
-              <button
-                onClick={async () => {
-                  const res = await api.purgeExternalTrash(activeSource.id, null);
-                  setTrashMsg(`Purged all ${res.deleted_files} files (${formatBytes(res.freed_bytes)} freed)`);
-                  await loadTrash();
-                }}
-                className="btn-secondary text-rose-300 py-1 px-2.5 text-xs"
-              >
-                Empty Trash
-              </button>
-              <button onClick={() => setTrashOpen(false)} className="text-slate-400 hover:text-white text-xs">
-                Close
-              </button>
-            </div>
-          </div>
-          {trashMsg && <p className="text-xs text-emerald-300">{trashMsg}</p>}
-          {trashItems.length === 0 ? (
-            <p className="text-xs text-slate-500">_ImmichSlim_Trash is empty.</p>
-          ) : (
-            <div className="max-h-48 overflow-y-auto divide-y divide-slate-800 text-xs">
-              {trashItems.slice(0, 100).map((t) => (
-                <div key={t.rel_path} className="py-1.5 flex items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] text-slate-300 truncate">{t.rel_path}</span>
-                  <div className="flex items-center gap-3 shrink-0">
-                    <span className="text-slate-400">
-                      {t.age_days}d · {formatBytes(t.size_bytes)}
-                    </span>
-                    <button
-                      onClick={async () => {
-                        await api.restoreExternalTrash(activeSource.id, [t.rel_path]);
-                        setTrashMsg(`Restored ${t.rel_path}`);
-                        await loadTrash();
-                      }}
-                      className="text-cyan-300 hover:underline"
-                    >
-                      Restore
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
       {errors.length > 0 && (
-        <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+        <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300 space-y-1">
           {errors.map((e, i) => (
             <div key={i}>
               <strong>{e.source}:</strong> {e.error}
@@ -358,10 +252,10 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
                   type="checkbox"
                   checked={candidates.length > 0 && selectedIds.size === candidates.length}
                   onChange={() =>
-                    setSelectedIds(
+                    onChangeSelectedIds(
                       selectedIds.size === candidates.length
                         ? new Set()
-                        : new Set(candidates.map((c) => c.id))
+                        : new Set(candidates.map(itemKey))
                     )
                   }
                 />
@@ -381,51 +275,54 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
                 </td>
               </tr>
             ) : (
-              candidates.map((c) => (
-                <tr key={c.id} className="hover:bg-slate-800/40">
-                  <td className="p-3">
-                    <input
-                      type="checkbox"
-                      checked={selectedIds.has(c.id)}
-                      onChange={() => {
-                        setSelectedIds((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(c.id)) next.delete(c.id);
-                          else next.add(c.id);
-                          return next;
-                        });
-                      }}
-                    />
-                  </td>
-                  <td className="p-3 font-mono text-[11px] text-slate-200">{c.original_path}</td>
-                  <td className="p-3 uppercase text-slate-300">{c.media_type}</td>
-                  <td className="p-3 text-slate-400">{c.age_days}d</td>
-                  <td className="p-3 text-slate-300">{formatBytes(c.size_bytes)}</td>
-                  <td className="p-3">
-                    {c.live_verified ? (
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        {c.safety_badge}
-                      </span>
-                    ) : c.safety_warning ? (
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300">
-                        <AlertTriangle className="w-3.5 h-3.5" />
-                        {c.safety_warning}
-                      </span>
-                    ) : (
-                      <span className="text-slate-500">—</span>
-                    )}
-                    {onVisualCompare && (
-                      <button
-                        onClick={() => onVisualCompare(c, effectiveProfileId)}
-                        className="ml-2 text-[11px] text-indigo-300 hover:underline"
-                      >
-                        Visual Test
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))
+              candidates.map((c) => {
+                const key = itemKey(c);
+                return (
+                  <tr key={key} className="hover:bg-slate-800/40">
+                    <td className="p-3">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.has(key)}
+                        onChange={() => {
+                          onChangeSelectedIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(key)) next.delete(key);
+                            else next.add(key);
+                            return next;
+                          });
+                        }}
+                      />
+                    </td>
+                    <td className="p-3 font-mono text-[11px] text-slate-200">{c.original_path}</td>
+                    <td className="p-3 uppercase text-slate-300">{c.media_type}</td>
+                    <td className="p-3 text-slate-400">{c.age_days}d</td>
+                    <td className="p-3 text-slate-300">{formatBytes(c.size_bytes)}</td>
+                    <td className="p-3">
+                      {c.live_verified ? (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {c.safety_badge}
+                        </span>
+                      ) : c.safety_warning ? (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          {c.safety_warning}
+                        </span>
+                      ) : (
+                        <span className="text-slate-500">—</span>
+                      )}
+                      {onVisualCompare && (
+                        <button
+                          onClick={() => onVisualCompare(c, effectiveProfileId)}
+                          className="ml-2 text-[11px] text-indigo-300 hover:underline"
+                        >
+                          Visual Test
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>

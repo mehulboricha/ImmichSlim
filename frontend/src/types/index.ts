@@ -1,7 +1,9 @@
 export type TabId =
   | 'dashboard'
   | 'internal'
+  | 'internal_trash'
   | 'external'
+  | 'external_trash'
   | 'studio'
   | 'inspector'
   | 'settings'
@@ -287,4 +289,25 @@ export interface HistoryRecord {
   dry_run: boolean;
   error_log: string;
   created_at: string;
+}
+
+export interface ScanState {
+  mode: 'internal' | 'external';
+  status: 'idle' | 'running' | 'completed' | 'cancelled' | 'failed';
+  running: boolean;
+  scan_id: string;
+  started_at: string;
+  finished_at: string;
+  params: Record<string, any>;
+  total_targets: number;
+  completed_targets: number;
+  current_target: string;
+  message: string;
+  candidates: CandidateItem[];
+  count: number;
+  total_bytes: number;
+  live_mov_reclaimable_bytes: number;
+  live_verified_count: number;
+  live_warning_count: number;
+  errors: any[];
 }

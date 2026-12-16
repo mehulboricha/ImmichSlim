@@ -889,6 +889,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     { id: 'auth', label: 'Account & Security', icon: Lock },
   ];
 
+  const hasUnsavedChanges =
+    JSON.stringify(draft) !== JSON.stringify(config) ||
+    (!profDraft.builtin && JSON.stringify(profDraft) !== JSON.stringify(activeProf));
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -899,6 +903,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </p>
         </div>
         <div className="flex items-center gap-3">
+          {hasUnsavedChanges && (
+            <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-medium">
+              Unsaved changes
+            </span>
+          )}
           {statusMsg && <span className="text-xs text-emerald-400">{statusMsg}</span>}
           <button onClick={handleSaveAll} disabled={saving} className="btn-primary">
             <Save className="w-3.5 h-3.5" /> {saving ? 'Saving...' : 'Save Configuration'}
