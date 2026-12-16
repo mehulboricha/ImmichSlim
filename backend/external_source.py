@@ -225,6 +225,7 @@ class SmbBackend:
 
     def __init__(self, cfg: ExternalSourceConfig) -> None:
         self.cfg = cfg
+        self._auth_protocol: str = "negotiate"
 
     def _unc(self, rel_path: str = "") -> str:
         clean_share = self.cfg.smb_share.strip().strip("/\\")
@@ -241,11 +242,12 @@ class SmbBackend:
         self,
         *,
         fresh: bool = False,
-        auth_protocol: str = "negotiate",
+        auth_protocol: str | None = None,
         connection_cache: dict[str, Any] | None = None,
     ) -> Any:
         import smbclient
 
+        proto = auth_protocol or self._auth_protocol
         smbclient.ClientConfig(require_secure_negotiate=False)
         if fresh and connection_cache is None:
             smbclient.reset_connection_cache(fail_on_error=False)
@@ -255,7 +257,7 @@ class SmbBackend:
             password=self.cfg.smb_password or None,
             port=self.cfg.smb_port,
             require_signing=False,
-            auth_protocol=auth_protocol,
+            auth_protocol=proto,
             connection_cache=connection_cache,
         )
         return smbclient
@@ -271,10 +273,12 @@ class SmbBackend:
             try:
                 smbclient = self._register(fresh=fresh, auth_protocol=proto, connection_cache=cache)
                 try:
-                    return list(smbclient.scandir(unc, connection_cache=cache))
+                    entries = list(smbclient.scandir(unc, connection_cache=cache))
                 except AccessDenied:
                     # Retry without FILE_READ_EA in case share/filesystem ACL denies extended attributes
-                    return list(smbclient.scandir(unc, desired_access=min_dir_access, connection_cache=cache))
+                    entries = list(smbclient.scandir(unc, desired_access=min_dir_access, connection_cache=cache))
+                self._auth_protocol = proto
+                return entries
             except (AccessDenied, SMBAuthenticationError) as exc:
                 last_exc = exc
                 continue
@@ -616,21 +620,29 @@ def list_smb_shares(
                 last_exc = exc
                 continue
 
-            mapped_to_guest = bool(username.strip()) and sess.session_key is None
+            is_guest = sess.session_key is None
+            mapped_to_guest = bool(username.strip()) and is_guest
             try:
                 tree = TreeConnect(sess, f"\\\\{clean_host}\\IPC$")
                 try:
                     tree.connect(require_secure_negotiate=False)
-                except AccessDenied as exc:
+                except AccessDenied:
                     if mapped_to_guest:
-                        raise PermissionError(
+                        last_exc = PermissionError(
                             f'SMB server mapped user "{username}" to a Guest/Anonymous session and denied IPC$ access. '
                             "Verify the SMB username and password."
-                        ) from exc
-                    raise PermissionError(
-                        "SMB authentication succeeded, but the server denied IPC$ share browsing "
-                        "(STATUS_ACCESS_DENIED). Enter the exact Share Name manually above and click Open Share."
-                    ) from exc
+                        )
+                    elif not username.strip() and is_guest:
+                        last_exc = PermissionError(
+                            "Connected as Guest/Anonymous (SMB Username is blank), and the server denied IPC$ share browsing. "
+                            "Enter your SMB Username & Password or type the exact Share Name manually above and click Open Share."
+                        )
+                    else:
+                        last_exc = PermissionError(
+                            "SMB authentication succeeded, but the server denied IPC$ share browsing "
+                            "(STATUS_ACCESS_DENIED). Enter the exact Share Name manually above and click Open Share."
+                        )
+                    continue
 
                 try:
                     pipe = Open(tree, "srvsvc")
@@ -643,7 +655,6 @@ def list_smb_shares(
                         FilePipePrinterAccessMask.GENERIC_READ | FilePipePrinterAccessMask.GENERIC_WRITE,
                     )
                     opened = False
-                    open_exc: Exception | None = None
                     for mask in pipe_masks:
                         try:
                             pipe = Open(tree, "srvsvc")
@@ -657,20 +668,21 @@ def list_smb_shares(
                             )
                             opened = True
                             break
-                        except AccessDenied as exc:
-                            open_exc = exc
+                        except AccessDenied:
                             continue
 
                     if not opened:
                         if mapped_to_guest:
-                            raise PermissionError(
+                            last_exc = PermissionError(
                                 f'SMB server mapped user "{username}" to Guest and denied share enumeration. '
                                 "Verify your SMB username and password."
-                            ) from open_exc
-                        raise PermissionError(
-                            "SMB server denied share-list enumeration on IPC$/srvsvc (STATUS_ACCESS_DENIED). "
-                            "Enter the Share Name manually above and click Open Share."
-                        ) from open_exc
+                            )
+                        else:
+                            last_exc = PermissionError(
+                                "SMB server denied share-list enumeration on IPC$/srvsvc (STATUS_ACCESS_DENIED). "
+                                "Enter the Share Name manually above and click Open Share."
+                            )
+                        continue
 
                     try:
                         srvsvc_uuid = uuid.UUID("4b324fc8-1670-01d3-1278-5a47bf6ee188").bytes_le
@@ -704,16 +716,18 @@ def list_smb_shares(
                         except Exception:
                             try:
                                 return _rpc_netr_share_enum(pipe, clean_host, level=0, call_id=3)
-                            except AccessDenied as exc:
+                            except AccessDenied:
                                 if mapped_to_guest:
-                                    raise PermissionError(
+                                    last_exc = PermissionError(
                                         f'SMB server mapped user "{username}" to Guest and denied share enumeration. '
                                         "Verify your SMB username and password."
-                                    ) from exc
-                                raise PermissionError(
-                                    "SMB server denied share-list enumeration (STATUS_ACCESS_DENIED). "
-                                    "Enter the Share Name manually above and click Open Share."
-                                ) from exc
+                                    )
+                                else:
+                                    last_exc = PermissionError(
+                                        "SMB server denied share-list enumeration (STATUS_ACCESS_DENIED). "
+                                        "Enter the Share Name manually above and click Open Share."
+                                    )
+                                continue
                     finally:
                         pipe.close()
                 finally:
