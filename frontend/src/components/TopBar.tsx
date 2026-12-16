@@ -103,10 +103,10 @@ export const TopBar: React.FC<TopBarProps> = ({
           <button
             onClick={onLogout}
             title={`Signed in as ${username} — Sign Out`}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800/80 hover:bg-rose-500/20 border border-slate-700/80 hover:border-rose-500/40 text-xs text-slate-300 hover:text-rose-200 transition whitespace-nowrap"
+            aria-label="Sign Out"
+            className="flex items-center justify-center p-2 rounded-xl bg-slate-800/80 hover:bg-rose-500/20 border border-slate-700/80 hover:border-rose-500/40 text-xs text-slate-300 hover:text-rose-200 transition"
           >
             <LogOut className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">{username}</span>
           </button>
         )}
       </div>
