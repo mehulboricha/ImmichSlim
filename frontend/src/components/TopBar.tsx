@@ -62,7 +62,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           >
             <Activity className="w-3.5 h-3.5 shrink-0" />
             <span>
-              {macLoad?.label || 'Mac Load'}: <strong>{macVal.toFixed(2)}</strong>
+              Load: <strong>{macVal.toFixed(2)}</strong>
             </span>
           </div>
         )}
