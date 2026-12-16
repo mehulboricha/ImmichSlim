@@ -665,3 +665,60 @@ def test_skip_tracking_remembers_same_settings_and_resets_on_change(tmp_path: Pa
     assert "6.8% larger" in filtered_inc[0]["skip_reason"]
     assert st_inc.skipped_history_count == 1
     db.close()
+
+
+def test_smb_walk_files_preserves_cache_and_reads_smb_info() -> None:
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from backend.config import ExternalSourceConfig
+    from backend.external_source import SmbBackend
+
+    backend = SmbBackend(
+        ExternalSourceConfig(
+            name="NAS",
+            source_type="smb",
+            smb_host="192.168.1.50",
+            smb_share="Photos",
+            smb_username="pi",
+            smb_password="secret",
+        )
+    )
+
+    dt = datetime(2025, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+
+    class _FakeEntry:
+        def __init__(self, name: str, size: int) -> None:
+            self.name = name
+            self.smb_info = SimpleNamespace(end_of_file=size, last_write_time=dt)
+
+        def is_dir(self) -> bool:
+            return False
+
+        def stat(self) -> object:
+            raise AssertionError("entry.stat() must not be called when smb_info is present")
+
+    reset_calls: list[object] = []
+    seen_caches: list[object] = []
+
+    with (
+        patch.object(
+            SmbBackend,
+            "_scandir_compat",
+            side_effect=lambda unc, *, fresh=False, connection_cache=None: (
+                seen_caches.append(connection_cache) or [_FakeEntry("IMG_0001.JPG", 4321)]
+            ),
+        ),
+        patch("smbclient.reset_connection_cache", side_effect=lambda **kw: reset_calls.append(kw.get("connection_cache"))),
+    ):
+        entries = backend.walk_files([])
+
+    assert len(entries) == 1
+    assert entries[0].name == "IMG_0001.JPG"
+    assert entries[0].size_bytes == 4321
+    assert entries[0].mtime == dt.timestamp()
+    # Caller-managed walk_cache was shared across scandir and cleaned up exactly once in finally
+    assert isinstance(seen_caches[0], dict)
+    assert len(reset_calls) == 1
+    assert reset_calls[0] is seen_caches[0]

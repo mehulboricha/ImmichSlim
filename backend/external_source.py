@@ -349,7 +349,13 @@ class SmbBackend:
             raise last_exc
         return None
 
-    def _scandir_compat(self, unc: str, *, fresh: bool = False) -> list[Any]:
+    def _scandir_compat(
+        self,
+        unc: str,
+        *,
+        fresh: bool = False,
+        connection_cache: dict[str, Any] | None = None,
+    ) -> list[Any]:
         from smbprotocol.exceptions import (
             AccessDenied,
             NtStatus,
@@ -360,11 +366,15 @@ class SmbBackend:
 
         min_dir_access = DirectoryAccessMask.FILE_LIST_DIRECTORY | DirectoryAccessMask.FILE_READ_ATTRIBUTES
         last_exc: Exception | None = None
+        owns_cache = connection_cache is None
         for proto, signing in self._auth_candidates():
-            cache: dict[str, Any] | None = {} if fresh else None
+            cache: dict[str, Any] | None = (
+                connection_cache if connection_cache is not None else ({} if fresh else None)
+            )
+            attempt_failed = False
             try:
                 smbclient = self._register(
-                    fresh=fresh,
+                    fresh=fresh and owns_cache,
                     auth_protocol=proto,
                     require_signing=signing,
                     connection_cache=cache,
@@ -381,21 +391,27 @@ class SmbBackend:
             except SMBOSError as exc:
                 if exc.ntstatus == NtStatus.STATUS_ACCESS_DENIED:
                     last_exc = exc
+                    attempt_failed = True
                     fresh = True
                     continue
+                attempt_failed = True
                 raise
             except (AccessDenied, SMBAuthenticationError) as exc:
                 last_exc = exc
+                attempt_failed = True
                 fresh = True
                 continue
             except Exception as exc:
                 if "authenticated as a guest" in str(exc):
                     last_exc = exc
+                    attempt_failed = True
                     fresh = True
                     continue
+                attempt_failed = True
                 raise
             finally:
-                if cache is not None:
+                # Never wipe a caller-supplied cache on success; only clean temporary internal caches or failed attempts
+                if cache is not None and (owns_cache or attempt_failed):
                     import smbclient as _sc
 
                     _sc.reset_connection_cache(fail_on_error=False, connection_cache=cache)
@@ -429,20 +445,47 @@ class SmbBackend:
         }
 
     def list_tree(self, rel_path: str = "", max_depth: int = 2) -> list[dict[str, Any]]:
-        nodes: list[dict[str, Any]] = []
-        for entry in sorted(self._scandir_compat(self._unc(rel_path)), key=lambda e: e.name.lower()):
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            child_rel = posixpath.join(rel_path, entry.name) if rel_path else entry.name
-            children = self.list_tree(child_rel, max_depth - 1) if max_depth > 1 else []
-            nodes.append({"name": entry.name, "rel_path": child_rel, "children": children})
-        return nodes
+        import smbclient as _sc
+
+        tree_cache: dict[str, Any] = {}
+
+        def _build(cur_rel: str, depth: int) -> list[dict[str, Any]]:
+            nodes: list[dict[str, Any]] = []
+            for entry in sorted(
+                self._scandir_compat(self._unc(cur_rel), connection_cache=tree_cache),
+                key=lambda e: e.name.lower(),
+            ):
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                child_rel = posixpath.join(cur_rel, entry.name) if cur_rel else entry.name
+                children = _build(child_rel, depth - 1) if depth > 1 else []
+                nodes.append({"name": entry.name, "rel_path": child_rel, "children": children})
+            return nodes
+
+        try:
+            return _build(rel_path, max_depth)
+        finally:
+            _sc.reset_connection_cache(fail_on_error=False, connection_cache=tree_cache)
+
+    @staticmethod
+    def _entry_size_and_mtime(entry: Any) -> tuple[int, float]:
+        si = getattr(entry, "smb_info", None)
+        if si is not None and getattr(si, "last_write_time", None) is not None:
+            return int(getattr(si, "end_of_file", 0) or 0), float(si.last_write_time.timestamp())
+        st = entry.stat()
+        return int(st.st_size), float(st.st_mtime)
 
     def walk_files(self, exclusions: list[str]) -> list[RemoteFileEntry]:
+        import smbclient as _sc
+
         files: list[RemoteFileEntry] = []
+        walk_cache: dict[str, Any] = {}
 
         def _walk(rel_dir: str) -> None:
-            for entry in sorted(self._scandir_compat(self._unc(rel_dir)), key=lambda e: e.name.lower()):
+            for entry in sorted(
+                self._scandir_compat(self._unc(rel_dir), connection_cache=walk_cache),
+                key=lambda e: e.name.lower(),
+            ):
                 if entry.name.startswith("._") or entry.name == ".DS_Store":
                     continue
                 child_rel = posixpath.join(rel_dir, entry.name) if rel_dir else entry.name
@@ -452,21 +495,24 @@ class SmbBackend:
                     _walk(child_rel)
                 else:
                     try:
-                        st = entry.stat()
+                        size_bytes, mtime = self._entry_size_and_mtime(entry)
                     except OSError:
                         continue
                     files.append(
                         RemoteFileEntry(
                             rel_path=child_rel,
                             name=entry.name,
-                            size_bytes=st.st_size,
-                            mtime=st.st_mtime,
+                            size_bytes=size_bytes,
+                            mtime=mtime,
                             parent_rel=rel_dir,
                         )
                     )
 
-        _walk("")
-        return files
+        try:
+            _walk("")
+            return files
+        finally:
+            _sc.reset_connection_cache(fail_on_error=False, connection_cache=walk_cache)
 
     def exists(self, rel_path: str) -> bool:
         unc = self._unc(rel_path)
@@ -558,14 +604,21 @@ class SmbBackend:
         return str(self._with_smb_retry(_op))
 
     def list_mirror_trash(self, trash_folder: str = "_ImmichSlim_Trash") -> list[dict[str, Any]]:
+        import smbclient as _sc
+
         now_ts = datetime.now(timezone.utc).timestamp()
         items: list[dict[str, Any]] = []
         if not self.exists(trash_folder):
             return []
 
+        trash_cache: dict[str, Any] = {}
+
         def _walk_trash(rel_dir: str) -> None:
             full_rel = posixpath.join(trash_folder, rel_dir) if rel_dir else trash_folder
-            for entry in sorted(self._scandir_compat(self._unc(full_rel)), key=lambda e: e.name.lower()):
+            for entry in sorted(
+                self._scandir_compat(self._unc(full_rel), connection_cache=trash_cache),
+                key=lambda e: e.name.lower(),
+            ):
                 if entry.name.startswith("._"):
                     continue
                 child_rel = posixpath.join(rel_dir, entry.name) if rel_dir else entry.name
@@ -573,21 +626,24 @@ class SmbBackend:
                     _walk_trash(child_rel)
                 else:
                     try:
-                        st = entry.stat()
+                        size_bytes, mtime = self._entry_size_and_mtime(entry)
                     except OSError:
                         continue
                     items.append(
                         {
                             "rel_path": child_rel,
                             "name": entry.name,
-                            "size_bytes": st.st_size,
-                            "age_days": round(max(0.0, (now_ts - st.st_mtime) / 86400.0), 1),
-                            "mtime": st.st_mtime,
+                            "size_bytes": size_bytes,
+                            "age_days": round(max(0.0, (now_ts - mtime) / 86400.0), 1),
+                            "mtime": mtime,
                         }
                     )
 
-        _walk_trash("")
-        return items
+        try:
+            _walk_trash("")
+            return items
+        finally:
+            _sc.reset_connection_cache(fail_on_error=False, connection_cache=trash_cache)
 
     def purge_mirror_trash(
         self,
