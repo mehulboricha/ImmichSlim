@@ -67,8 +67,10 @@ ImmichSlim/
 │           └── LoginScreen.tsx       # Built-in authentication screen (default ImmichSlim / ImmichSlim)
 ├── scripts/
 │   ├── setup.sh                      # Installs Homebrew deps (ffmpeg, exiftool, libavif, node, python), creates .venv (uv or venv), builds frontend
-│   └── start.sh                      # Auto-runs setup if needed, launches uvicorn on 127.0.0.1:8765, opens browser
+│   ├── start.sh                      # Auto-runs setup if needed, launches uvicorn on 127.0.0.1:8765, opens browser
+│   └── stop_force.sh                 # Gracefully stops then SIGKILLs any running ImmichSlim uvicorn/worker processes and cleans ./.temp
 ├── start.sh                          # Root convenience wrapper invoking scripts/start.sh
+├── stop_force.sh                     # Root convenience wrapper invoking scripts/stop_force.sh
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── LIVE_PHOTOS_AND_HDR.md

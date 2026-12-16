@@ -59,6 +59,8 @@ cd ImmichSlim
 
 `./start.sh` automatically runs `scripts/setup.sh` on first launch (checks Homebrew `ffmpeg`, `exiftool`, `node`; creates `.venv`; builds the React frontend; initializes `./data/config.yaml` from `config.example.yaml`), starts Uvicorn on `127.0.0.1:8765`, and opens `http://localhost:8765`.
 
+- **Stop / Force-Kill:** Press `Ctrl + C` in foreground terminal, or run `./stop_force.sh` to stop (and `SIGKILL` if needed) any running ImmichSlim server/workers and clean `./.temp`.
+
 - **Default Web GUI Login:** Username `ImmichSlim` / Password `ImmichSlim` (stored as a salted PBKDF2-HMAC-SHA256 hash in `./data/config.yaml`). Change it anytime in **Settings -> Account & Security**.
 
 ### CLI Usage
