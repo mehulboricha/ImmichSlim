@@ -26,10 +26,17 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
-      const data = await res.json();
-      msg = data.detail || data.message || msg;
+      const raw = await res.text();
+      if (raw) {
+        try {
+          const data = JSON.parse(raw);
+          msg = data.detail || data.message || raw;
+        } catch {
+          msg = raw;
+        }
+      }
     } catch {
-      msg = await res.text();
+      // Keep default HTTP status message
     }
     throw new Error(msg);
   }

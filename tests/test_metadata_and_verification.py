@@ -86,3 +86,23 @@ def test_verify_converted_media_detects_mismatches(tmp_path: Path) -> None:
         assert "Creation date mismatch" in bad_ver.reason
     finally:
         et.shutdown()
+
+
+def test_exiftool_copy_metadata_allows_unchanged_and_rejects_errors(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    et = ExifToolRunner()
+    src = tmp_path / "a.jpg"
+    dst = tmp_path / "b.heic"
+    src.write_bytes(b"a")
+    dst.write_bytes(b"b")
+
+    with patch.object(et, "execute", return_value="    0 image files updated\n    1 image files unchanged\n"):
+        et.copy_metadata(src, dst)
+
+    with patch.object(et, "execute", return_value="    0 image files updated\n    1 files weren't updated due to errors\n"):
+        try:
+            et.copy_metadata(src, dst)
+            raise AssertionError("Expected RuntimeError when ExifTool reports errors")
+        except RuntimeError as exc:
+            assert "ExifTool failed to copy metadata" in str(exc)

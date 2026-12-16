@@ -349,7 +349,13 @@ class ExifToolRunner:
             str(converted),
         ]
         out = self.execute(args)
-        if "0 image files updated" in out and "1 image files updated" not in out:
+        out_lower = out.lower()
+        has_error = "weren't updated due to errors" in out_lower or (
+            "0 image files updated" in out_lower
+            and "1 image files unchanged" not in out_lower
+            and "1 image files updated" not in out_lower
+        )
+        if has_error:
             raise RuntimeError(f"ExifTool failed to copy metadata to {converted.name}: {out.strip()}")
         if reset_orientation:
             self.execute(["-Orientation=1", "-n", "-overwrite_original", str(converted)])
