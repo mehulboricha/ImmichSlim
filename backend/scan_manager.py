@@ -58,6 +58,7 @@ class ScanState:
     live_mov_reclaimable_bytes: int = 0
     live_verified_count: int = 0
     live_warning_count: int = 0
+    duplicate_count: int = 0
     skipped_history_count: int = 0
     errors: list[dict[str, str]] = field(default_factory=list)
 
@@ -73,6 +74,7 @@ class ScanState:
         else:
             self.live_verified_count = sum(1 for c in self.candidates if c.get("live_verified"))
             self.live_warning_count = sum(1 for c in self.candidates if c.get("safety_warning"))
+            self.duplicate_count = sum(1 for c in self.candidates if c.get("duplicate_output_exists"))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,6 +97,7 @@ class ScanState:
             "live_mov_reclaimable_bytes": self.live_mov_reclaimable_bytes,
             "live_verified_count": self.live_verified_count,
             "live_warning_count": self.live_warning_count,
+            "duplicate_count": self.duplicate_count,
             "skipped_history_count": self.skipped_history_count,
             "errors": self.errors,
         }
@@ -338,6 +341,7 @@ class ScanManager:
                         profile=p,
                         temp_dir=temp_dir,
                         media_filter=media_filter,
+                        db=self.db,
                     ),
                 )
                 cands = self._filter_resolved_candidates(

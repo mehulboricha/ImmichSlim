@@ -1,14 +1,18 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  CopyCheck,
   FolderOpen,
   Play,
   RefreshCw,
   ShieldCheck,
+  Trash2,
   XCircle,
 } from 'lucide-react';
-import { formatBytes } from '../api/client';
+import { api, formatBytes } from '../api/client';
+import { LibraryControls, PaginationBar } from './LibraryPagination';
+import { filterAndSortCandidates, type SortMode } from '../utils/libraryView';
 import type {
   CandidateItem,
   ConversionProfile,
@@ -70,8 +74,30 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
   onRequireLiveConfirm,
   onVisualCompare,
 }) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortMode, setSortMode] = useState<SortMode>('size_desc');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [dupMsg, setDupMsg] = useState('');
+  const [trashingDups, setTrashingDups] = useState(false);
+
   const loading = scanState.running;
   const candidates = scanState.candidates || [];
+  const filteredCandidates = useMemo(
+    () => filterAndSortCandidates(candidates, searchQuery, sortMode),
+    [candidates, searchQuery, sortMode]
+  );
+  const totalPages = Math.max(1, Math.ceil(filteredCandidates.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedCandidates = useMemo(
+    () => filteredCandidates.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredCandidates, safePage, pageSize]
+  );
+
+  useEffect(() => {
+    setPage(1);
+  }, [searchQuery, sortMode, candidates.length]);
+
   const errors = scanState.errors || [];
   const activeScanLoad = scanState.current_instance_id
     ? (instanceLoads || []).find((l) => l.instance_id === scanState.current_instance_id && l.enabled)
@@ -95,7 +121,30 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
   };
 
   const selectedItems =
-    selectedIds.size > 0 ? candidates.filter((c) => selectedIds.has(itemKey(c))) : candidates;
+    selectedIds.size > 0 ? filteredCandidates.filter((c) => selectedIds.has(itemKey(c))) : filteredCandidates;
+  const duplicateTargets = selectedItems.filter((c) => c.duplicate_output_exists && c.source_id);
+
+  const handleTrashDuplicates = async () => {
+    if (duplicateTargets.length === 0) return;
+    setTrashingDups(true);
+    setDupMsg('');
+    try {
+      const res = await api.trashExternalDuplicates(
+        duplicateTargets.map((d) => ({
+          source_id: d.source_id || '',
+          rel_path: d.original_path,
+          duplicate_output_path: d.duplicate_output_path || '',
+        }))
+      );
+      const errNote = res.errors?.length ? ` (${res.errors.length} errors)` : '';
+      setDupMsg(`Moved ${res.moved_count} redundant original(s) to _ImmichSlim_Trash${errNote}`);
+      onChangeSelectedIds(new Set());
+    } catch (e: any) {
+      setDupMsg(`Failed to move duplicates: ${e.message}`);
+    } finally {
+      setTrashingDups(false);
+    }
+  };
 
   const triggerRun = (runDry: boolean, stripLiveOnly: boolean) => {
     if (selectedItems.length === 0) return;
@@ -206,6 +255,7 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
               { id: 'photos', label: 'Photos' },
               { id: 'videos', label: 'Videos' },
               { id: 'live', label: 'Live Photos (Double-Verified .MOV)' },
+              { id: 'duplicates', label: `Duplicate Pairs${(scanState.duplicate_count || 0) > 0 ? ` (${scanState.duplicate_count})` : ''}` },
             ].map((m) => (
               <button
                 key={m.id}
@@ -247,43 +297,96 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
         </div>
       )}
 
-      {/* Action Buttons */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="text-xs text-slate-400">
-          Found <strong className="text-slate-200">{candidates.length}</strong> items
-          {(scanState.skipped_history_count || 0) > 0 && (
-            <>
-              {' '}
-              (<strong>{scanState.skipped_history_count}</strong> previously done/skipped hidden)
-            </>
-          )}{' '}
-          ·{' '}
-          <strong className="text-emerald-400">
-            {candidates.filter((c) => c.live_verified).length} Double-Verified Live .MOV
-          </strong>{' '}
-          ·{' '}
-          <strong className="text-amber-400">
-            {candidates.filter((c) => c.safety_warning).length} Safety Warnings
-          </strong>
+      {/* Action Buttons & Search / Sort */}
+      <div className="glass-card p-3.5 space-y-3">
+        <LibraryControls
+          search={searchQuery}
+          onSearchChange={setSearchQuery}
+          sortMode={sortMode}
+          onSortChange={setSortMode}
+          totalFiltered={filteredCandidates.length}
+          selectedCount={selectedIds.size}
+          onSelectTopN={(n) =>
+            onChangeSelectedIds(new Set(filteredCandidates.slice(0, n).map(itemKey)))
+          }
+          allFilteredSelected={
+            filteredCandidates.length > 0 && filteredCandidates.every((c) => selectedIds.has(itemKey(c)))
+          }
+          onToggleSelectAll={() =>
+            onChangeSelectedIds(
+              filteredCandidates.length > 0 && filteredCandidates.every((c) => selectedIds.has(itemKey(c)))
+                ? new Set()
+                : new Set(filteredCandidates.map(itemKey))
+            )
+          }
+          onClearSelection={() => onChangeSelectedIds(new Set())}
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/70">
+          <div className="text-xs text-slate-400">
+            Found <strong className="text-slate-200">{filteredCandidates.length}</strong>
+            {filteredCandidates.length !== candidates.length ? ` of ${candidates.length}` : ''} items
+            {(scanState.skipped_history_count || 0) > 0 && (
+              <>
+                {' '}
+                (<strong>{scanState.skipped_history_count}</strong> previously done/skipped hidden)
+              </>
+            )}{' '}
+            ·{' '}
+            <strong className="text-emerald-400">
+              {filteredCandidates.filter((c) => c.live_verified).length} Double-Verified Live .MOV
+            </strong>{' '}
+            ·{' '}
+            <strong className="text-amber-400">
+              {filteredCandidates.filter((c) => c.safety_warning).length} Safety Warnings
+            </strong>
+            {filteredCandidates.some((c) => c.duplicate_output_exists) && (
+              <>
+                {' '}
+                ·{' '}
+                <strong className="text-cyan-300">
+                  {filteredCandidates.filter((c) => c.duplicate_output_exists).length} Duplicate Pairs
+                </strong>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            {duplicateTargets.length > 0 && (
+              <button
+                onClick={handleTrashDuplicates}
+                disabled={trashingDups}
+                className="btn-secondary border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/15"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {trashingDups
+                  ? 'Moving...'
+                  : `Move ${duplicateTargets.length} Duplicate Original(s) to _ImmichSlim_Trash`}
+              </button>
+            )}
+            <button
+              onClick={() => triggerRun(true, false)}
+              disabled={selectedItems.length === 0}
+              className="btn-secondary"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-amber-400" /> Dry-Run ({selectedItems.length})
+            </button>
+            <button
+              onClick={() => triggerRun(dryRun, false)}
+              disabled={selectedItems.length === 0}
+              className="btn-primary"
+            >
+              <Play className="w-3.5 h-3.5" /> {dryRun ? 'Run Dry-Run' : 'Run Optimization'} (
+              {selectedItems.length})
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => triggerRun(true, false)}
-            disabled={selectedItems.length === 0}
-            className="btn-secondary"
-          >
-            <ShieldCheck className="w-3.5 h-3.5 text-amber-400" /> Dry-Run ({selectedItems.length})
-          </button>
-          <button
-            onClick={() => triggerRun(dryRun, false)}
-            disabled={selectedItems.length === 0}
-            className="btn-primary"
-          >
-            <Play className="w-3.5 h-3.5" /> {dryRun ? 'Run Dry-Run' : 'Run Optimization'} (
-            {selectedItems.length})
-          </button>
-        </div>
+        {dupMsg && (
+          <div className="text-xs text-cyan-200 bg-cyan-500/10 border border-cyan-500/30 rounded-lg px-3 py-2">
+            {dupMsg}
+          </div>
+        )}
       </div>
 
       {/* Queue Table with Double-Safety Indicators */}
@@ -294,12 +397,16 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
               <th className="p-3 w-8">
                 <input
                   type="checkbox"
-                  checked={candidates.length > 0 && selectedIds.size === candidates.length}
+                  checked={
+                    filteredCandidates.length > 0 &&
+                    filteredCandidates.every((c) => selectedIds.has(itemKey(c)))
+                  }
                   onChange={() =>
                     onChangeSelectedIds(
-                      selectedIds.size === candidates.length
+                      filteredCandidates.length > 0 &&
+                        filteredCandidates.every((c) => selectedIds.has(itemKey(c)))
                         ? new Set()
-                        : new Set(candidates.map(itemKey))
+                        : new Set(filteredCandidates.map(itemKey))
                     )
                   }
                 />
@@ -312,14 +419,16 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800/70">
-            {candidates.length === 0 ? (
+            {filteredCandidates.length === 0 ? (
               <tr>
                 <td colSpan={6} className="p-10 text-center text-slate-500">
-                  No scanned items yet. Configure a Mounted Volume or SMB share in Settings and click Scan.
+                  {candidates.length === 0
+                    ? 'No scanned items yet. Configure a Mounted Volume or SMB share in Settings and click Scan.'
+                    : 'No items match your search filter.'}
                 </td>
               </tr>
             ) : (
-              candidates.map((c) => {
+              pagedCandidates.map((c) => {
                 const key = itemKey(c);
                 return (
                   <tr key={key} className="hover:bg-slate-800/40">
@@ -352,6 +461,15 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
                           <AlertTriangle className="w-3.5 h-3.5" />
                           {c.safety_warning}
                         </span>
+                      ) : c.duplicate_output_exists ? (
+                        <span
+                          title={`Target file already exists: ${c.duplicate_output_path || ''}`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-300"
+                        >
+                          <CopyCheck className="w-3.5 h-3.5" />
+                          Duplicate Exists: {c.duplicate_output_path?.split('/').pop()} (
+                          {formatBytes(c.duplicate_output_size || 0)})
+                        </span>
                       ) : c.previously_skipped ? (
                         <span
                           title={c.skip_reason || ''}
@@ -378,6 +496,17 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
           </tbody>
         </table>
       </div>
+
+      <PaginationBar
+        page={safePage}
+        pageSize={pageSize}
+        totalItems={filteredCandidates.length}
+        onPageChange={setPage}
+        onPageSizeChange={(s) => {
+          setPageSize(s);
+          setPage(1);
+        }}
+      />
     </div>
   );
 };

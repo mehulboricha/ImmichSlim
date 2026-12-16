@@ -754,3 +754,79 @@ def test_external_scan_unpaired_mov_does_not_raise_safety_warning_keyerror(tmp_p
         duration_probe_fn=lambda _: 1.0,
     )
     assert res["safety_warning"] == ""
+
+
+def test_external_mov_probe_cache_duplicate_detector_and_rich_webhooks(tmp_path: Path) -> None:
+    import os
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+
+    from backend.cli import build_parser
+    from backend.config import ExternalSourceConfig
+    from backend.database import Database
+    from backend.external_source import VolumeBackend, scan_external_candidates
+    from backend.pipeline import build_webhook_request
+
+    src_dir = tmp_path / "ext_cache"
+    src_dir.mkdir()
+    still = src_dir / "IMG_1001.HEIC"
+    still.write_bytes(b"heic")
+    mov = src_dir / "IMG_1001.MOV"
+    mov.write_bytes(b"mov-v1")
+    # Duplicate pre-existing converted video + original video
+    orig_vid = src_dir / "TRIP.MOV"
+    orig_vid.write_bytes(b"orig-trip-video")
+    dup_vid = src_dir / "TRIP_h265.mp4"
+    dup_vid.write_bytes(b"converted-trip-video")
+
+    old_ts = datetime(2022, 1, 1, tzinfo=timezone.utc).timestamp()
+    for p in (still, mov, orig_vid, dup_vid):
+        os.utime(p, (old_ts, old_ts))
+
+    src = ExternalSourceConfig(id="ext-cache-test", name="CacheTest", source_type="volume", volume_path=str(src_dir))
+    prof = get_builtin_profiles()[0].model_copy(deep=True)
+    db = Database(tmp_path / "cache.db")
+
+    probe_calls = 0
+
+    def _fake_probe(_path: Path) -> float:
+        nonlocal probe_calls
+        probe_calls += 1
+        return 2.4
+
+    with patch("backend.external_source.probe_video_duration", side_effect=_fake_probe):
+        cands1 = scan_external_candidates(src, 365, prof, tmp_path / ".temp", db=db)
+        assert probe_calls == 1
+        # Second scan with unchanged size & mtime hits SQLite cache -> 0 ffprobe calls!
+        cands2 = scan_external_candidates(src, 365, prof, tmp_path / ".temp", db=db)
+        assert probe_calls == 1
+        # Changing file size invalidates cached probe entry
+        mov.write_bytes(b"mov-v2-modified-size")
+        os.utime(mov, (old_ts, old_ts))
+        scan_external_candidates(src, 365, prof, tmp_path / ".temp", db=db)
+        assert probe_calls == 2
+
+    # Duplicate pair detector identifies TRIP.MOV <-> TRIP_h265.mp4
+    dup_items = [c for c in cands1 if c.get("duplicate_output_exists")]
+    assert len(dup_items) == 1
+    assert dup_items[0]["original_path"] == "TRIP.MOV"
+    assert dup_items[0]["duplicate_output_path"] == "TRIP_h265.mp4"
+    assert len(cands2) == len(cands1)
+
+    # Rich webhook formatting for Discord, Slack, ntfy, and Home Assistant
+    ctx = {"status": "completed", "mode": "internal", "succeeded": 4, "skipped": 1, "failed": 0, "bytes_saved": 50_000_000}
+    d_json, _, _ = build_webhook_request("https://discord.com/api/webhooks/123/abc", ctx)
+    assert d_json and "embeds" in d_json
+    s_json, _, _ = build_webhook_request("https://hooks.slack.com/services/T/B/X", ctx)
+    assert s_json and "text" in s_json
+    n_json, n_raw, n_hdr = build_webhook_request("https://ntfy.sh/immichslim_topic", ctx)
+    assert n_json is None and n_raw is not None and "Title" in n_hdr
+    h_json, _, _ = build_webhook_request("http://homeassistant.local:8123/api/webhook/immichslim", ctx)
+    assert h_json and h_json["saved_human"] and h_json["event"] == "immichslim_job_completed"
+
+    # CLI parser accepts --include-skipped
+    parsed = build_parser().parse_args(["run", "--mode", "external", "--include-skipped", "--limit", "10"])
+    assert parsed.include_skipped is True and parsed.limit == 10
+    vb = VolumeBackend(src_dir)
+    assert vb.exists("TRIP_h265.mp4")
+    db.close()

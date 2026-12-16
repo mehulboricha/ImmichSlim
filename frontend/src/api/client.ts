@@ -178,6 +178,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ source_id, older_than_days }),
     }),
+  trashExternalDuplicates: (items: { source_id: string; rel_path: string; duplicate_output_path?: string }[]) =>
+    request<{ ok: boolean; moved: any[]; moved_count: number; errors: any[] }>('/api/external/trash-duplicates', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    }),
+  testWebhook: (webhook_url: string) =>
+    request<{ ok: boolean; status_code?: number; detail: string }>('/api/notifications/test', {
+      method: 'POST',
+      body: JSON.stringify({ webhook_url }),
+    }),
   startJob: (payload: {
     mode: 'internal' | 'external';
     items: any[];

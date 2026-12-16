@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckSquare,
   Cloud,
@@ -12,6 +12,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { formatBytes } from '../api/client';
+import { LibraryControls, PaginationBar } from './LibraryPagination';
+import { filterAndSortCandidates, type SortMode } from '../utils/libraryView';
 import type {
   CandidateItem,
   ConversionProfile,
@@ -73,9 +75,28 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   onVisualCompare,
 }) => {
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortMode, setSortMode] = useState<SortMode>('size_desc');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
 
   const loading = scanState.running;
   const candidates = scanState.candidates || [];
+  const filteredCandidates = useMemo(
+    () => filterAndSortCandidates(candidates, searchQuery, sortMode),
+    [candidates, searchQuery, sortMode]
+  );
+  const totalPages = Math.max(1, Math.ceil(filteredCandidates.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedCandidates = useMemo(
+    () => filteredCandidates.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredCandidates, safePage, pageSize]
+  );
+
+  useEffect(() => {
+    setPage(1);
+  }, [searchQuery, sortMode, candidates.length]);
+
   const scanErrors = scanState.errors || [];
   const liveMovBytes = scanState.live_mov_reclaimable_bytes || 0;
   const activeScanLoad = scanState.current_instance_id
@@ -112,11 +133,11 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   };
 
   const selectFirstN = (n: number) => {
-    onChangeSelectedIds(new Set(candidates.slice(0, n).map((c) => c.id)));
+    onChangeSelectedIds(new Set(filteredCandidates.slice(0, n).map((c) => c.id)));
   };
 
   const selectedItems =
-    selectedIds.size > 0 ? candidates.filter((c) => selectedIds.has(c.id)) : candidates;
+    selectedIds.size > 0 ? filteredCandidates.filter((c) => selectedIds.has(c.id)) : filteredCandidates;
 
   const triggerRun = (runDry: boolean, stripLiveOnly: boolean) => {
     if (selectedItems.length === 0) return;
@@ -314,90 +335,97 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
         </div>
       )}
 
-      {/* Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2 text-xs text-slate-300">
-          <span>
-            <strong>{candidates.length}</strong> eligible
-            {(scanState.skipped_history_count || 0) > 0 && (
-              <span className="text-slate-400">
-                {' '}
-                (<strong>{scanState.skipped_history_count}</strong> previously done/skipped hidden)
-              </span>
-            )}{' '}
-            · Live .MOV reclaimable:{' '}
-            <strong className="text-amber-300">{formatBytes(liveMovBytes)}</strong>
-          </span>
-          {candidates.length > 0 && (
-            <>
-              <button onClick={() => selectFirstN(5)} className="btn-secondary py-1 px-2.5 text-xs">
-                Select 5 to Test
+      {/* Action Bar & Search / Sort */}
+      <div className="glass-card p-3.5 space-y-3">
+        <LibraryControls
+          search={searchQuery}
+          onSearchChange={setSearchQuery}
+          sortMode={sortMode}
+          onSortChange={setSortMode}
+          totalFiltered={filteredCandidates.length}
+          selectedCount={selectedIds.size}
+          onSelectTopN={selectFirstN}
+          allFilteredSelected={
+            filteredCandidates.length > 0 && filteredCandidates.every((c) => selectedIds.has(c.id))
+          }
+          onToggleSelectAll={() =>
+            onChangeSelectedIds(
+              filteredCandidates.length > 0 && filteredCandidates.every((c) => selectedIds.has(c.id))
+                ? new Set()
+                : new Set(filteredCandidates.map((c) => c.id))
+            )
+          }
+          onClearSelection={() => onChangeSelectedIds(new Set())}
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/70">
+          <div className="flex items-center gap-2 text-xs text-slate-300">
+            <span>
+              <strong>{filteredCandidates.length}</strong>
+              {filteredCandidates.length !== candidates.length ? ` of ${candidates.length}` : ''} eligible
+              {(scanState.skipped_history_count || 0) > 0 && (
+                <span className="text-slate-400">
+                  {' '}
+                  (<strong>{scanState.skipped_history_count}</strong> previously done/skipped hidden)
+                </span>
+              )}{' '}
+              · Live .MOV reclaimable:{' '}
+              <strong className="text-amber-300">{formatBytes(liveMovBytes)}</strong>
+            </span>
+            <div className="flex items-center border border-slate-700 rounded-lg overflow-hidden ml-2">
+              <button
+                onClick={() => setViewMode('grid')}
+                className={`p-1.5 ${viewMode === 'grid' ? 'bg-indigo-600 text-white' : 'bg-slate-900 text-slate-400'}`}
+              >
+                <Grid className="w-3.5 h-3.5" />
               </button>
               <button
-                onClick={() =>
-                  onChangeSelectedIds(
-                    selectedIds.size === candidates.length
-                      ? new Set()
-                      : new Set(candidates.map((c) => c.id))
-                  )
-                }
-                className="btn-secondary py-1 px-2.5 text-xs"
+                onClick={() => setViewMode('list')}
+                className={`p-1.5 ${viewMode === 'list' ? 'bg-indigo-600 text-white' : 'bg-slate-900 text-slate-400'}`}
               >
-                {selectedIds.size === candidates.length ? 'Clear All' : 'Select All'}
+                <List className="w-3.5 h-3.5" />
               </button>
-            </>
-          )}
-          <div className="flex items-center border border-slate-700 rounded-lg overflow-hidden ml-2">
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
             <button
-              onClick={() => setViewMode('grid')}
-              className={`p-1.5 ${viewMode === 'grid' ? 'bg-indigo-600 text-white' : 'bg-slate-900 text-slate-400'}`}
+              onClick={() => triggerRun(true, false)}
+              disabled={selectedItems.length === 0}
+              className="btn-secondary"
             >
-              <Grid className="w-3.5 h-3.5" />
+              <ShieldCheck className="w-3.5 h-3.5 text-amber-400" /> Dry-Run ({selectedItems.length})
             </button>
             <button
-              onClick={() => setViewMode('list')}
-              className={`p-1.5 ${viewMode === 'list' ? 'bg-indigo-600 text-white' : 'bg-slate-900 text-slate-400'}`}
+              onClick={() => triggerRun(dryRun, true)}
+              disabled={selectedItems.filter((i) => i.eligible_live_strip).length === 0}
+              className="btn-secondary border-amber-500/40 text-amber-300 hover:bg-amber-500/15"
             >
-              <List className="w-3.5 h-3.5" />
+              <Sparkles className="w-3.5 h-3.5" /> Strip Live Photos Only (
+              {selectedItems.filter((i) => i.eligible_live_strip).length})
+            </button>
+            <button
+              onClick={() => triggerRun(dryRun, false)}
+              disabled={selectedItems.length === 0}
+              className="btn-primary"
+            >
+              <Play className="w-3.5 h-3.5" /> {dryRun ? 'Run Dry-Run' : 'Run Optimization'} (
+              {selectedItems.length})
             </button>
           </div>
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap">
-          <button
-            onClick={() => triggerRun(true, false)}
-            disabled={selectedItems.length === 0}
-            className="btn-secondary"
-          >
-            <ShieldCheck className="w-3.5 h-3.5 text-amber-400" /> Dry-Run ({selectedItems.length})
-          </button>
-          <button
-            onClick={() => triggerRun(dryRun, true)}
-            disabled={selectedItems.filter((i) => i.eligible_live_strip).length === 0}
-            className="btn-secondary border-amber-500/40 text-amber-300 hover:bg-amber-500/15"
-          >
-            <Sparkles className="w-3.5 h-3.5" /> Strip Live Photos Only (
-            {selectedItems.filter((i) => i.eligible_live_strip).length})
-          </button>
-          <button
-            onClick={() => triggerRun(dryRun, false)}
-            disabled={selectedItems.length === 0}
-            className="btn-primary"
-          >
-            <Play className="w-3.5 h-3.5" /> {dryRun ? 'Run Dry-Run' : 'Run Optimization'} (
-            {selectedItems.length})
-          </button>
         </div>
       </div>
 
       {/* Results Grid or List */}
-      {candidates.length === 0 ? (
+      {filteredCandidates.length === 0 ? (
         <div className="glass-card p-12 text-center text-sm text-slate-500">
-          Configure an Immich Instance &amp; user in Settings and click <strong>Scan Internal Assets</strong> to preview eligible media.
+          {candidates.length === 0
+            ? 'Configure an Immich Instance & user in Settings and click Scan Internal Assets to preview eligible media.'
+            : 'No assets match your search filter.'}
         </div>
       ) : viewMode === 'grid' ? (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
-          {candidates.map((c) => {
+          {pagedCandidates.map((c) => {
             const checked = selectedIds.has(c.id);
             return (
               <div
@@ -492,7 +520,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
-              {candidates.map((c) => (
+              {pagedCandidates.map((c) => (
                 <tr
                   key={c.id}
                   onClick={() => toggleOne(c.id)}
@@ -523,6 +551,17 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
           </table>
         </div>
       )}
+
+      <PaginationBar
+        page={safePage}
+        pageSize={pageSize}
+        totalItems={filteredCandidates.length}
+        onPageChange={setPage}
+        onPageSizeChange={(s) => {
+          setPageSize(s);
+          setPage(1);
+        }}
+      />
     </div>
   );
 };

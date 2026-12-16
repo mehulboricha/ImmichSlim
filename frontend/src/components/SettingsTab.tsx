@@ -798,6 +798,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   // Test feedback states
   const [testResult, setTestResult] = useState<string>('');
   const [userTests, setUserTests] = useState<Record<string, LoadTestResult>>({});
+  const [webhookTesting, setWebhookTesting] = useState(false);
+  const [webhookTestResult, setWebhookTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [scheduleOut, setScheduleOut] = useState<{ launchd_plist: string; cron_line: string; install_hint: string } | null>(null);
   const [schedHour, setSchedHour] = useState(2);
   const [schedMin, setSchedMin] = useState(30);
@@ -1732,7 +1734,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       {subTab === 'notifications' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
           <div className="glass-card p-5 space-y-3">
-            <h3 className="text-sm font-semibold text-white">Webhook Notifications (Home Assistant / Discord / ntfy)</h3>
+            <h3 className="text-sm font-semibold text-white">Webhook Notifications (Home Assistant / Discord / Slack / ntfy)</h3>
             <label className="flex items-center gap-2 text-slate-200">
               <input
                 type="checkbox"
@@ -1748,7 +1750,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             </label>
             <input
               type="text"
-              placeholder="http://homeassistant.local:8123/api/webhook/immichslim"
+              placeholder="https://discord.com/api/webhooks/... or https://ntfy.sh/your-topic or Home Assistant URL"
               value={draft.notifications.webhook_url}
               onChange={(e) =>
                 setDraft({
@@ -1758,6 +1760,62 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               }
               className="input-field"
             />
+            <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-300">
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={draft.notifications.notify_on_complete}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      notifications: { ...draft.notifications, notify_on_complete: e.target.checked },
+                    })
+                  }
+                />
+                Notify on batch completion
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={draft.notifications.notify_on_error}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      notifications: { ...draft.notifications, notify_on_error: e.target.checked },
+                    })
+                  }
+                />
+                Notify on errors
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                disabled={webhookTesting || !draft.notifications.webhook_url.trim()}
+                onClick={async () => {
+                  setWebhookTesting(true);
+                  setWebhookTestResult(null);
+                  try {
+                    const res = await api.testWebhook(draft.notifications.webhook_url);
+                    setWebhookTestResult({ ok: true, text: res.detail || 'Delivered' });
+                  } catch (e: any) {
+                    setWebhookTestResult({ ok: false, text: e.message || 'Webhook failed' });
+                  } finally {
+                    setWebhookTesting(false);
+                  }
+                }}
+                className="btn-secondary"
+              >
+                {webhookTesting ? 'Sending Test...' : 'Test Webhook'}
+              </button>
+              {webhookTestResult && (
+                <span className={`text-xs ${webhookTestResult.ok ? 'text-emerald-300' : 'text-rose-300'}`}>
+                  {webhookTestResult.text}
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Auto-formats embeds for Discord, Slack, ntfy topics, and rich JSON digests for Home Assistant.
+            </p>
           </div>
 
           <div className="glass-card p-5 space-y-3">

@@ -20,6 +20,7 @@ from backend.config import (
     VIDEO_EXTENSIONS,
     ConversionProfile,
     ExternalSourceConfig,
+    build_output_filename,
     resolve_live_photo_age_days,
 )
 from backend.media_engine import (
@@ -1147,6 +1148,7 @@ def scan_external_candidates(
     temp_dir: Path,
     media_filter: str = "all",
     now_ts: float | None = None,
+    db: Any = None,
 ) -> list[dict[str, Any]]:
     """Scan an external source and return eligible files with Live Photo double-safety metadata."""
     backend = get_storage_backend(source_cfg)
@@ -1154,23 +1156,43 @@ def scan_external_candidates(
     ref_ts = now_ts or datetime.now(timezone.utc).timestamp()
     live_age_threshold = resolve_live_photo_age_days(global_age_days, profile.live_photo)
 
-    # Group files by folder for O(1) still-image pairing
+    # Group files by folder for O(1) still-image pairing & duplicate output detection
     by_folder: dict[str, dict[str, RemoteFileEntry]] = {}
     for e in entries:
         by_folder.setdefault(e.parent_rel, {})[e.name.lower()] = e
 
+    cached_durations: dict[str, tuple[int, float, float]] = (
+        db.get_cached_mov_durations(source_cfg.id) if (db is not None and source_cfg.id) else {}
+    )
+    fresh_probes: list[tuple[str, int, float, float]] = []
+
     def _probe_mov_duration(mov_entry: RemoteFileEntry) -> float:
+        hit = cached_durations.get(mov_entry.rel_path)
+        if hit is not None and hit[0] == mov_entry.size_bytes and abs(hit[1] - mov_entry.mtime) < 0.05:
+            return hit[2]
         if isinstance(backend, VolumeBackend):
-            return probe_video_duration(backend._resolve_rel(mov_entry.rel_path))
-        # For SMB, download only into ./.temp inside isolated folder and clean up immediately
-        probe_dir = temp_dir / "_probe_mov"
-        probe_dir.mkdir(parents=True, exist_ok=True)
-        tmp_mov = probe_dir / f"{uuid.uuid4().hex[:8]}_{mov_entry.name}"
-        try:
-            backend.copy_to_temp(mov_entry.rel_path, tmp_mov)
-            return probe_video_duration(tmp_mov)
-        finally:
-            tmp_mov.unlink(missing_ok=True)
+            dur = probe_video_duration(backend._resolve_rel(mov_entry.rel_path))
+        else:
+            # For SMB, download only into ./.temp inside isolated folder and clean up immediately
+            probe_dir = temp_dir / "_probe_mov"
+            probe_dir.mkdir(parents=True, exist_ok=True)
+            tmp_mov = probe_dir / f"{uuid.uuid4().hex[:8]}_{mov_entry.name}"
+            try:
+                backend.copy_to_temp(mov_entry.rel_path, tmp_mov)
+                dur = probe_video_duration(tmp_mov)
+            finally:
+                tmp_mov.unlink(missing_ok=True)
+        fresh_probes.append((mov_entry.rel_path, mov_entry.size_bytes, mov_entry.mtime, float(dur)))
+        return dur
+
+    def _detect_duplicate_output(entry: RemoteFileEntry, media_kind: str) -> tuple[bool, str, int]:
+        out_name = build_output_filename(entry.name, media_kind, profile)
+        if out_name.lower() == entry.name.lower():
+            return False, "", 0
+        dup = by_folder.get(entry.parent_rel, {}).get(out_name.lower())
+        if dup is None:
+            return False, "", 0
+        return True, dup.rel_path, dup.size_bytes
 
     candidates: list[dict[str, Any]] = []
     for entry in entries:
@@ -1234,11 +1256,15 @@ def scan_external_candidates(
         ):
             continue
 
+        dup_exists, dup_path, dup_size = _detect_duplicate_output(entry, media_kind)
+        if media_filter == "duplicates" and not dup_exists:
+            continue
+
         if is_android_motion:
             eligible_live_strip = (profile.live_photo.policy == "strip") and (age_days >= live_age_threshold)
             skip_reason = evaluate_profile_skip_reason(entry.name, media_kind, profile)
             eligible_convert = (age_days >= global_age_days) and (skip_reason is None)
-            if not eligible_live_strip and not eligible_convert:
+            if not eligible_live_strip and not eligible_convert and not dup_exists:
                 continue
             candidates.append(
                 {
@@ -1258,6 +1284,9 @@ def scan_external_candidates(
                     "live_photo_paired_still": entry.name,
                     "safety_badge": f"Android Motion Photo (~{round(motion_embedded_bytes / 1024 / 1024, 2)} MB MP4)",
                     "safety_warning": "",
+                    "duplicate_output_exists": dup_exists,
+                    "duplicate_output_path": dup_path,
+                    "duplicate_output_size": dup_size,
                     "eligible_live_strip": eligible_live_strip,
                     "eligible_convert": eligible_convert,
                 }
@@ -1266,8 +1295,10 @@ def scan_external_candidates(
 
         if live_info["is_verified_live_photo"]:
             eligible_live_strip = (profile.live_photo.policy == "strip") and (age_days >= live_age_threshold)
-            if not eligible_live_strip and not (
-                profile.live_photo.policy == "compress_mov" and age_days >= live_age_threshold
+            if (
+                not eligible_live_strip
+                and not (profile.live_photo.policy == "compress_mov" and age_days >= live_age_threshold)
+                and not dup_exists
             ):
                 continue
             candidates.append(
@@ -1287,18 +1318,21 @@ def scan_external_candidates(
                     "live_photo_duration_sec": live_info["duration_sec"],
                     "safety_badge": live_info["safety_badge"],
                     "safety_warning": "",
+                    "duplicate_output_exists": dup_exists,
+                    "duplicate_output_path": dup_path,
+                    "duplicate_output_size": dup_size,
                     "eligible_live_strip": eligible_live_strip,
                     "eligible_convert": profile.live_photo.policy == "compress_mov" and age_days >= live_age_threshold,
                 }
             )
             continue
 
-        # Standard photo or video (including paired .mov that exceeded duration limit -> safety_warning)
+        # Standard photo or video (including paired .mov that exceeded duration limit -> safety_warning, or pre-existing duplicate output)
         skip_reason = evaluate_profile_skip_reason(entry.name, media_kind, profile)
         has_safety_warning = bool(live_info.get("safety_warning"))
-        if age_days < global_age_days and not has_safety_warning:
+        if age_days < global_age_days and not has_safety_warning and not dup_exists:
             continue
-        if skip_reason is not None and not has_safety_warning:
+        if skip_reason is not None and not has_safety_warning and not dup_exists:
             continue
 
         candidates.append(
@@ -1318,9 +1352,15 @@ def scan_external_candidates(
                 "live_photo_duration_sec": live_info.get("duration_sec"),
                 "safety_badge": "",
                 "safety_warning": live_info.get("safety_warning", ""),
+                "duplicate_output_exists": dup_exists,
+                "duplicate_output_path": dup_path,
+                "duplicate_output_size": dup_size,
                 "eligible_live_strip": False,
                 "eligible_convert": (age_days >= global_age_days) and (skip_reason is None),
             }
         )
+
+    if db is not None and source_cfg.id and fresh_probes:
+        db.upsert_mov_durations(source_cfg.id, fresh_probes)
 
     return candidates

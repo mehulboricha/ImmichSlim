@@ -294,6 +294,9 @@ export interface CandidateItem {
   camera?: string;
   previously_skipped?: boolean;
   skip_reason?: string;
+  duplicate_output_exists?: boolean;
+  duplicate_output_path?: string;
+  duplicate_output_size?: number;
 }
 
 export interface HistoryRecord {
@@ -345,6 +348,7 @@ export interface ScanState {
   live_mov_reclaimable_bytes: number;
   live_verified_count: number;
   live_warning_count: number;
+  duplicate_count?: number;
   skipped_history_count?: number;
   errors: any[];
 }

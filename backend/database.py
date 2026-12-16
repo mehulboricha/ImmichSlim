@@ -115,6 +115,19 @@ class Database:
                 );
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS external_probe_cache (
+                    source_id TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    mtime REAL NOT NULL,
+                    duration_sec REAL NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (source_id, rel_path)
+                );
+                """
+            )
             # Safe forward migrations for existing DBs
             for stmt in (
                 "ALTER TABLE jobs ADD COLUMN undone INTEGER NOT NULL DEFAULT 0",
@@ -480,21 +493,63 @@ class Database:
             saved_b = t.get("total_bytes_saved", 0) or 0
             saved_pct = (saved_b / orig_b * 100.0) if orig_b > 0 else 0.0
 
-            return {
-                "total_records": t.get("total_records", 0),
-                "total_succeeded": t.get("total_succeeded", 0),
-                "total_failed": t.get("total_failed", 0),
-                "total_original_bytes": orig_b,
-                "total_new_bytes": t.get("total_new_bytes", 0) or 0,
-                "total_bytes_saved": saved_b,
-                "saved_percent": round(saved_pct, 2),
-                "live_photos_stripped": t.get("live_photos_stripped", 0),
-                "live_photo_bytes_saved": t.get("live_photo_bytes_saved", 0) or 0,
-                "avg_encoding_fps": round(float(t.get("avg_encoding_fps", 0.0) or 0.0), 1),
-                "by_user": [dict(r) for r in by_user],
-                "by_mode": [dict(r) for r in by_mode],
-                "by_action": [dict(r) for r in by_action],
-            }
+        return {
+            "total_records": t.get("total_records", 0),
+            "total_succeeded": t.get("total_succeeded", 0),
+            "total_failed": t.get("total_failed", 0),
+            "total_original_bytes": orig_b,
+            "total_new_bytes": t.get("total_new_bytes", 0) or 0,
+            "total_bytes_saved": saved_b,
+            "saved_percent": round(saved_pct, 2),
+            "live_photos_stripped": t.get("live_photos_stripped", 0),
+            "live_photo_bytes_saved": t.get("live_photo_bytes_saved", 0) or 0,
+            "avg_encoding_fps": round(float(t.get("avg_encoding_fps", 0.0) or 0.0), 1),
+            "by_user": [dict(r) for r in by_user],
+            "by_mode": [dict(r) for r in by_mode],
+            "by_action": [dict(r) for r in by_action],
+        }
+
+    def get_cached_mov_durations(self, source_id: str) -> dict[str, tuple[int, float, float]]:
+        """Load cached (size_bytes, mtime, duration_sec) for an external source."""
+        if not source_id:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT rel_path, size_bytes, mtime, duration_sec FROM external_probe_cache WHERE source_id = ?",
+                (source_id,),
+            ).fetchall()
+        return {
+            r["rel_path"]: (int(r["size_bytes"]), float(r["mtime"]), float(r["duration_sec"]))
+            for r in rows
+        }
+
+    def upsert_mov_durations(
+        self,
+        source_id: str,
+        entries: list[tuple[str, int, float, float]],
+    ) -> None:
+        """Batch-store probed .mov durations keyed by (source_id, rel_path)."""
+        if not source_id or not entries:
+            return
+        now_iso = _utc_now_iso()
+        payload = [
+            (source_id, rel_path, int(size_bytes), float(mtime), float(dur), now_iso)
+            for rel_path, size_bytes, mtime, dur in entries
+        ]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO external_probe_cache (source_id, rel_path, size_bytes, mtime, duration_sec, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_id, rel_path) DO UPDATE SET
+                    size_bytes = excluded.size_bytes,
+                    mtime = excluded.mtime,
+                    duration_sec = excluded.duration_sec,
+                    updated_at = excluded.updated_at
+                """,
+                payload,
+            )
+            self._conn.commit()
 
     def record_load_sample(
         self,

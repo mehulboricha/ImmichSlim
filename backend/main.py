@@ -53,7 +53,7 @@ from backend.media_engine import (
     get_exiftool,
     probe_media,
 )
-from backend.pipeline import PipelineManager
+from backend.pipeline import PipelineManager, send_webhook_notification
 from backend.power_guard import get_battery_status
 from backend.preflight import check_preflight
 from backend.scan_manager import ScanManager
@@ -266,6 +266,20 @@ class ExternalTrashPurgeRequest(BaseModel):
 class ExternalTrashDeleteRequest(BaseModel):
     source_id: str
     rel_paths: list[str]
+
+
+class DuplicateTrashItem(BaseModel):
+    source_id: str
+    rel_path: str
+    duplicate_output_path: str = ""
+
+
+class ExternalTrashDuplicatesRequest(BaseModel):
+    items: list[DuplicateTrashItem]
+
+
+class NotificationTestRequest(BaseModel):
+    webhook_url: str = ""
 
 
 class VisualPreviewRequest(BaseModel):
@@ -1003,6 +1017,69 @@ def purge_external_trash(req: ExternalTrashPurgeRequest) -> dict[str, Any]:
         deleted_files += int(res.get("deleted_files", 0))
         freed_bytes += int(res.get("freed_bytes", 0))
     return {"ok": True, "deleted_files": deleted_files, "freed_bytes": freed_bytes}
+
+
+@app.post("/api/external/trash-duplicates")
+def trash_external_duplicates(req: ExternalTrashDuplicatesRequest) -> dict[str, Any]:
+    """Safely move originals to _ImmichSlim_Trash only after confirming their converted duplicate exists."""
+    rt = get_runtime()
+    cfg = rt.cfg_mgr.get()
+    moved: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+    moved_keys: set[tuple[str, str]] = set()
+    backends: dict[str, Any] = {}
+
+    for item in req.items:
+        src = next((s for s in cfg.external_sources if s.id == item.source_id), None)
+        if not src:
+            errors.append({"path": item.rel_path, "error": "External source not found"})
+            continue
+        backend = backends.setdefault(src.id, get_storage_backend(src))
+        try:
+            if item.duplicate_output_path and not backend.exists(item.duplicate_output_path):
+                errors.append(
+                    {
+                        "path": item.rel_path,
+                        "error": f"Converted pair no longer exists ({item.duplicate_output_path}) — refused to trash original",
+                    }
+                )
+                continue
+            if not backend.exists(item.rel_path):
+                errors.append({"path": item.rel_path, "error": "Original file not found"})
+                continue
+            trashed_path = backend.move_to_mirror_trash(item.rel_path)
+            moved.append({"source_id": src.id, "rel_path": item.rel_path, "trash_path": trashed_path})
+            moved_keys.add((src.id, item.rel_path))
+        except Exception as exc:
+            errors.append({"path": item.rel_path, "error": str(exc)})
+
+    if moved_keys:
+        ext_state = rt.scan_mgr.states["external"]
+        ext_state.candidates = [
+            c
+            for c in ext_state.candidates
+            if (c.get("source_id", ""), c.get("original_path", "")) not in moved_keys
+        ]
+        ext_state.recompute_totals()
+
+    return {"ok": len(errors) == 0, "moved": moved, "moved_count": len(moved), "errors": errors}
+
+
+@app.post("/api/notifications/test")
+async def test_notification(req: NotificationTestRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    cfg = rt.cfg_mgr.get()
+    url = req.webhook_url.strip()
+    if not url or "••••" in url:
+        url = cfg.notifications.webhook_url
+    try:
+        return await send_webhook_notification(
+            url,
+            {"status": "test", "mode": "system", "succeeded": 5, "skipped": 1, "failed": 0, "bytes_saved": 128_000_000},
+            raise_on_error=True,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/jobs")

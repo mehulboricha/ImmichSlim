@@ -16,6 +16,7 @@ from backend.load_guard import LoadGuard
 from backend.media_engine import get_exiftool
 from backend.pipeline import PipelineManager
 from backend.preflight import check_preflight
+from backend.scan_manager import ScanManager, ScanState
 from backend.temp_manager import TempManager
 
 
@@ -54,6 +55,8 @@ async def _run_cli(args: argparse.Namespace) -> int:
         profile = _prep_prof(fallback_profile)
         dry_run = bool(args.dry_run)
 
+        scan_mgr = ScanManager(db=db)
+        filter_state = ScanState(mode=args.mode)
         items: list[dict[str, Any]] = []
         if args.mode == "internal":
             for inst, u in cfg.iter_immich_users():
@@ -63,7 +66,17 @@ async def _run_cli(args: argparse.Namespace) -> int:
                 eff_age = resolve_conversion_age_days(cfg.performance.global_age_days, eff_prof, args.age_days)
                 client = ImmichClient(u.server_url, u.api_key)
                 assets = await client.search_internal_assets()
-                items.extend(classify_internal_candidates(assets, u, eff_age, eff_prof))
+                raw_cands = classify_internal_candidates(assets, u, eff_age, eff_prof)
+                items.extend(
+                    scan_mgr._filter_resolved_candidates(
+                        filter_state,
+                        raw_cands,
+                        "internal",
+                        eff_prof,
+                        cfg.performance.min_savings_percent,
+                        include_previously_skipped=bool(getattr(args, "include_skipped", False)),
+                    )
+                )
         elif args.mode == "external":
             for src in cfg.external_sources:
                 if not src.enabled:
@@ -72,14 +85,26 @@ async def _run_cli(args: argparse.Namespace) -> int:
                     continue
                 eff_prof = _prep_prof(src.get_effective_profile(cfg)) if use_inst_profiles else profile
                 eff_age = resolve_conversion_age_days(cfg.performance.global_age_days, eff_prof, args.age_days)
+                raw_cands = scan_external_candidates(
+                    src,
+                    global_age_days=eff_age,
+                    profile=eff_prof,
+                    temp_dir=temp_mgr.temp_dir,
+                    db=db,
+                )
                 items.extend(
-                    scan_external_candidates(
-                        src,
-                        global_age_days=eff_age,
-                        profile=eff_prof,
-                        temp_dir=temp_mgr.temp_dir,
+                    scan_mgr._filter_resolved_candidates(
+                        filter_state,
+                        raw_cands,
+                        "external",
+                        eff_prof,
+                        cfg.performance.min_savings_percent,
+                        include_previously_skipped=bool(getattr(args, "include_skipped", False)),
                     )
                 )
+
+        if filter_state.skipped_history_count > 0:
+            print(f"Filtered {filter_state.skipped_history_count} previously processed/skipped item(s)")
 
         if args.limit and args.limit > 0:
             items = items[: args.limit]
@@ -135,6 +160,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--live-custom-days", type=int, default=None)
     p.add_argument("--strip-live-only", action="store_true", help="Only strip Live Photo .mov companions")
     p.add_argument("--trigger-scan", action="store_true", help="Trigger Immich external scan after batch")
+    p.add_argument("--include-skipped", action="store_true", help="Include files previously skipped under same settings")
     p.add_argument("--limit", type=int, default=0, help="Limit number of items processed")
     p.add_argument("--dry-run", action="store_true", help="Simulate without modifying Immich or disk")
     return p

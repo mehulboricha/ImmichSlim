@@ -128,6 +128,121 @@ class PipelineState:
         }
 
 
+def _fmt_bytes_human(num_bytes: int) -> str:
+    val = float(max(0, int(num_bytes)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{int(val)} B" if unit == "B" else f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{int(num_bytes)} B"
+
+
+def build_webhook_request(
+    webhook_url: str,
+    event_data: dict[str, Any],
+) -> tuple[dict[str, Any] | None, bytes | None, dict[str, str]]:
+    """Build target-friendly webhook body & headers for Home Assistant, Discord, Slack, or ntfy."""
+    status = str(event_data.get("status", "completed"))
+    mode = str(event_data.get("mode", "internal"))
+    dry_run = bool(event_data.get("dry_run", False))
+    succeeded = int(event_data.get("succeeded", 0))
+    skipped = int(event_data.get("skipped", 0))
+    failed = int(event_data.get("failed", 0))
+    bytes_saved = int(event_data.get("bytes_saved", 0))
+    saved_human = _fmt_bytes_human(bytes_saved)
+    error = str(event_data.get("error", "") or "")
+    is_test = status == "test"
+
+    title = (
+        "ImmichSlim Test Notification"
+        if is_test
+        else f"ImmichSlim {'Dry-Run ' if dry_run else ''}Batch {status.title()} ({mode})"
+    )
+    summary = (
+        "Webhook connectivity verified! ImmichSlim is ready to send batch digests."
+        if is_test
+        else f"{succeeded} succeeded · {skipped} skipped · {failed} failed · Saved {saved_human}"
+        + (f" · Error: {error}" if error else "")
+    )
+    url_lower = webhook_url.lower()
+
+    if "discord.com/api/webhooks" in url_lower or "discordapp.com/api/webhooks" in url_lower:
+        color = 0xEF4444 if status == "failed" else (0x6366F1 if is_test else 0x10B981)
+        return (
+            {
+                "content": f"**{title}** — {summary}",
+                "embeds": [
+                    {
+                        "title": title,
+                        "description": summary,
+                        "color": color,
+                        "fields": [
+                            {"name": "Mode", "value": mode, "inline": True},
+                            {"name": "Succeeded", "value": str(succeeded), "inline": True},
+                            {"name": "Skipped", "value": str(skipped), "inline": True},
+                            {"name": "Failed", "value": str(failed), "inline": True},
+                            {"name": "Space Saved", "value": saved_human, "inline": True},
+                        ],
+                    }
+                ],
+            },
+            None,
+            {},
+        )
+
+    if "hooks.slack.com/" in url_lower:
+        return ({"text": f"*{title}*\n{summary}"}, None, {})
+
+    if "ntfy.sh/" in url_lower or "/ntfy/" in url_lower:
+        tags = "white_check_mark" if status != "failed" else "warning"
+        return (None, summary.encode("utf-8"), {"Title": title, "Tags": tags})
+
+    payload = {
+        "event": f"immichslim_job_{status}",
+        "title": title,
+        "summary": summary,
+        "message": summary,
+        "job_id": event_data.get("job_id", ""),
+        "mode": mode,
+        "profile_id": event_data.get("profile_id", ""),
+        "dry_run": dry_run,
+        "succeeded": succeeded,
+        "skipped": skipped,
+        "failed": failed,
+        "bytes_saved": bytes_saved,
+        "saved_human": saved_human,
+        "error": error,
+    }
+    return (payload, None, {})
+
+
+async def send_webhook_notification(
+    webhook_url: str,
+    event_data: dict[str, Any],
+    *,
+    raise_on_error: bool = False,
+) -> dict[str, Any]:
+    url = webhook_url.strip()
+    if not url:
+        if raise_on_error:
+            raise ValueError("Webhook URL is required")
+        return {"ok": False, "detail": "No webhook URL configured"}
+    json_body, raw_bytes, headers = build_webhook_request(url, event_data)
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            if json_body is not None:
+                resp = await client.post(url, json=json_body, headers=headers)
+            else:
+                resp = await client.post(url, content=raw_bytes or b"", headers=headers)
+            resp.raise_for_status()
+            return {"ok": True, "status_code": resp.status_code, "detail": f"Delivered (HTTP {resp.status_code})"}
+    except Exception as exc:
+        if raise_on_error:
+            raise RuntimeError(f"Webhook delivery failed: {exc}") from exc
+        return {"ok": False, "detail": str(exc)}
+
+
+    # PipelineManager starts below
 class PipelineManager:
     """Coordinates background optimization batches, WebSocket events, and pause/stop controls."""
 
@@ -1537,23 +1652,22 @@ class PipelineManager:
             return
         if status == "completed" and not notif.notify_on_complete:
             return
-        payload = {
-            "event": f"immichslim_job_{status}",
-            "job_id": self.state.job_id,
-            "mode": self.state.mode,
-            "profile_id": self.state.profile_id,
-            "dry_run": self.state.dry_run,
-            "succeeded": self.state.succeeded,
-            "skipped": self.state.skipped,
-            "failed": self.state.failed,
-            "bytes_saved": self.state.bytes_saved,
-            "error": error,
-        }
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                await client.post(notif.webhook_url, json=payload)
-        except Exception:
-            pass
+        await send_webhook_notification(
+            notif.webhook_url,
+            {
+                "status": status,
+                "job_id": self.state.job_id,
+                "mode": self.state.mode,
+                "profile_id": self.state.profile_id,
+                "dry_run": self.state.dry_run,
+                "succeeded": self.state.succeeded,
+                "skipped": self.state.skipped,
+                "failed": self.state.failed,
+                "bytes_saved": self.state.bytes_saved,
+                "error": error,
+            },
+            raise_on_error=False,
+        )
 
     async def undo_job(self, cfg: RootConfig, job_id: str) -> dict[str, Any]:
         """One-click Job-Level Rollback: restore originals and trash/remove converted replacements."""
