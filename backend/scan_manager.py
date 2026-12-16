@@ -14,8 +14,10 @@ from typing import Any
 from backend.config import (
     ConversionProfile,
     RootConfig,
+    compute_action_settings_signature,
     resolve_conversion_age_days,
 )
+from backend.database import Database
 from backend.external_source import scan_external_candidates
 from backend.immich_client import ImmichClient, classify_internal_candidates
 
@@ -56,6 +58,7 @@ class ScanState:
     live_mov_reclaimable_bytes: int = 0
     live_verified_count: int = 0
     live_warning_count: int = 0
+    skipped_history_count: int = 0
     errors: list[dict[str, str]] = field(default_factory=list)
 
     def recompute_totals(self) -> None:
@@ -92,6 +95,7 @@ class ScanState:
             "live_mov_reclaimable_bytes": self.live_mov_reclaimable_bytes,
             "live_verified_count": self.live_verified_count,
             "live_warning_count": self.live_warning_count,
+            "skipped_history_count": self.skipped_history_count,
             "errors": self.errors,
         }
 
@@ -99,13 +103,81 @@ class ScanState:
 class ScanManager:
     """Coordinates long-running Internal & External scans asynchronously on the backend."""
 
-    def __init__(self, emit_cb: Callable[[dict[str, Any]], Coroutine[Any, Any, None]] | None = None) -> None:
+    def __init__(
+        self,
+        emit_cb: Callable[[dict[str, Any]], Coroutine[Any, Any, None]] | None = None,
+        db: Database | None = None,
+    ) -> None:
         self._emit_cb = emit_cb
+        self.db = db
         self.states: dict[str, ScanState] = {
             "internal": ScanState(mode="internal"),
             "external": ScanState(mode="external"),
         }
         self._tasks: dict[str, asyncio.Task[None]] = {}
+
+    def _filter_resolved_candidates(
+        self,
+        state: ScanState,
+        candidates: list[dict[str, Any]],
+        mode: str,
+        prof: ConversionProfile,
+        min_savings_percent: float,
+        include_previously_skipped: bool,
+    ) -> list[dict[str, Any]]:
+        if not self.db or not candidates:
+            return candidates
+        by_id, by_path = self.db.load_resolved_index(mode)
+
+        def _check(cand: dict[str, Any], action_type: str) -> tuple[str | None, str]:
+            sig = compute_action_settings_signature(action_type, prof, min_savings_percent)
+            rows: list[dict[str, str]] = []
+            if mode == "internal" and cand.get("id"):
+                rows = by_id.get((cand["id"], action_type), [])
+            if not rows and cand.get("original_path"):
+                ush = cand.get("user_name") or cand.get("source_name") or ""
+                rows = by_path.get((ush, cand["original_path"], action_type), [])
+            for r in rows:
+                if r["status"] == "success":
+                    return "success", "Already optimized in a previous run"
+            for r in rows:
+                if r["status"] == "skipped" and Database._skip_row_matches_settings(
+                    r["profile_id"],
+                    r["settings_sig"],
+                    r["error_log"],
+                    prof.id,
+                    sig,
+                    min_savings_percent,
+                ):
+                    return "skipped", r["error_log"] or "Previously skipped with same settings"
+            return None, ""
+
+        kept: list[dict[str, Any]] = []
+        for c in candidates:
+            actions: list[str] = []
+            if c.get("eligible_live_strip"):
+                actions.append(
+                    "android_motion_strip" if c.get("is_android_motion_photo") else "live_photo_strip"
+                )
+            if c.get("eligible_convert"):
+                actions.append("video_convert" if c.get("media_type") == "video" else "photo_convert")
+            if not actions:
+                kept.append(c)
+                continue
+
+            results = [_check(c, act) for act in actions]
+            if all(st == "success" for st, _ in results):
+                state.skipped_history_count += 1
+                continue
+            if all(st in ("success", "skipped") for st, _ in results):
+                skip_reason = next((msg for st, msg in results if st == "skipped" and msg), "Previously skipped")
+                if not include_previously_skipped:
+                    state.skipped_history_count += 1
+                    continue
+                c["previously_skipped"] = True
+                c["skip_reason"] = skip_reason
+            kept.append(c)
+        return kept
 
     def set_emit_callback(
         self, emit_cb: Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
@@ -134,6 +206,7 @@ class ScanManager:
         live_age_mode: str | None = None,
         live_custom_days: int | None = None,
         profile_id: str | None = None,
+        include_previously_skipped: bool = False,
         emit_progress: bool = True,
     ) -> ScanState:
         use_inst_prof = not profile_id or profile_id == "__instance__"
@@ -175,6 +248,14 @@ class ScanManager:
                 cands = classify_internal_candidates(
                     raw_assets, u, age_days, prof, media_filter=media_filter
                 )
+                cands = self._filter_resolved_candidates(
+                    state,
+                    cands,
+                    "internal",
+                    prof,
+                    cfg.performance.min_savings_percent,
+                    include_previously_skipped,
+                )
                 state.candidates.extend(cands)
                 state.recompute_totals()
             except asyncio.CancelledError:
@@ -190,7 +271,12 @@ class ScanManager:
         state.current_instance_name = ""
         state.status = "completed"
         state.finished_at = datetime.now(timezone.utc).isoformat()
-        state.message = f"Completed: {state.count} eligible assets across {len(targets)} user(s)"
+        hidden_note = (
+            f" ({state.skipped_history_count} previously optimized/skipped hidden)"
+            if state.skipped_history_count > 0
+            else ""
+        )
+        state.message = f"Completed: {state.count} eligible assets across {len(targets)} user(s){hidden_note}"
         if emit_progress:
             await self._emit()
         return state
@@ -207,6 +293,7 @@ class ScanManager:
         live_age_mode: str | None = None,
         live_custom_days: int | None = None,
         profile_id: str | None = None,
+        include_previously_skipped: bool = False,
         emit_progress: bool = True,
     ) -> ScanState:
         use_inst_prof = not profile_id or profile_id == "__instance__"
@@ -253,6 +340,14 @@ class ScanManager:
                         media_filter=media_filter,
                     ),
                 )
+                cands = self._filter_resolved_candidates(
+                    state,
+                    cands,
+                    "external",
+                    prof,
+                    cfg.performance.min_savings_percent,
+                    include_previously_skipped,
+                )
                 state.candidates.extend(cands)
                 state.recompute_totals()
             except asyncio.CancelledError:
@@ -268,7 +363,12 @@ class ScanManager:
         state.current_instance_name = ""
         state.status = "completed"
         state.finished_at = datetime.now(timezone.utc).isoformat()
-        state.message = f"Completed: {state.count} eligible items across {len(targets)} source(s)"
+        hidden_note = (
+            f" ({state.skipped_history_count} previously optimized/skipped hidden)"
+            if state.skipped_history_count > 0
+            else ""
+        )
+        state.message = f"Completed: {state.count} eligible items across {len(targets)} source(s){hidden_note}"
         if emit_progress:
             await self._emit()
         return state

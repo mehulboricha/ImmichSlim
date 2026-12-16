@@ -105,11 +105,13 @@ export const api = {
     user_id?: string;
     media_filter?: string;
     profile_id?: string;
+    include_previously_skipped?: boolean;
   }) => request<any>('/api/internal/scan/start', { method: 'POST', body: JSON.stringify(payload) }),
   startExternalScan: (payload: {
     source_id?: string;
     media_filter?: string;
     profile_id?: string;
+    include_previously_skipped?: boolean;
   }) => request<any>('/api/external/scan/start', { method: 'POST', body: JSON.stringify(payload) }),
   cancelScan: (mode: 'internal' | 'external') =>
     request<any>(`/api/scan/cancel/${mode}`, { method: 'POST' }),

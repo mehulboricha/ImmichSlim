@@ -72,7 +72,8 @@ class AppRuntime:
         self.load_guard = LoadGuard(db=self.db)
         self.pipeline = PipelineManager(self.db, self.temp_mgr, self.load_guard)
         self.scan_mgr = ScanManager(
-            emit_cb=lambda msg: self.pipeline._broadcast(msg["type"], msg["data"])
+            emit_cb=lambda msg: self.pipeline._broadcast(msg["type"], msg["data"]),
+            db=self.db,
         )
         self._load_task: asyncio.Task[None] | None = None
 
@@ -244,6 +245,7 @@ class ScanStartRequest(BaseModel):
     live_age_mode: str | None = None
     live_custom_days: int | None = None
     profile_id: str | None = None
+    include_previously_skipped: bool = False
 
 
 class RetryFailedRequest(BaseModel):
@@ -625,6 +627,7 @@ async def start_internal_scan(req: ScanStartRequest) -> dict[str, Any]:
         live_age_mode=req.live_age_mode,
         live_custom_days=req.live_custom_days,
         profile_id=req.profile_id,
+        include_previously_skipped=req.include_previously_skipped,
     )
     return {"ok": True, "started": started, "scan": state.to_dict()}
 
@@ -638,6 +641,7 @@ async def scan_internal(
     live_age_mode: str | None = None,
     live_custom_days: int | None = None,
     profile_id: str | None = None,
+    include_previously_skipped: bool = False,
 ) -> dict[str, Any]:
     rt = get_runtime()
     return await rt.scan_mgr.run_internal_sync(
@@ -649,6 +653,7 @@ async def scan_internal(
         live_age_mode=live_age_mode,
         live_custom_days=live_custom_days,
         profile_id=profile_id,
+        include_previously_skipped=include_previously_skipped,
     )
 
 
@@ -842,6 +847,7 @@ async def start_external_scan(req: ScanStartRequest) -> dict[str, Any]:
         live_age_mode=req.live_age_mode,
         live_custom_days=req.live_custom_days,
         profile_id=req.profile_id,
+        include_previously_skipped=req.include_previously_skipped,
     )
     return {"ok": True, "started": started, "scan": state.to_dict()}
 
@@ -854,6 +860,7 @@ async def scan_external(
     live_age_mode: str | None = None,
     live_custom_days: int | None = None,
     profile_id: str | None = None,
+    include_previously_skipped: bool = False,
 ) -> dict[str, Any]:
     rt = get_runtime()
     return await rt.scan_mgr.run_external_sync(
@@ -865,6 +872,7 @@ async def scan_external(
         live_age_mode=live_age_mode,
         live_custom_days=live_custom_days,
         profile_id=profile_id,
+        include_previously_skipped=include_previously_skipped,
     )
 
 

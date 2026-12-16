@@ -546,3 +546,122 @@ async def test_live_policy_keep_enforcement_and_background_scan_manager(tmp_path
     assert rep["items"][0]["status"] == "skipped"
     assert "6.8% larger" in rep["items"][0]["reason"]
     db2.close()
+
+
+def test_skip_tracking_remembers_same_settings_and_resets_on_change(tmp_path: Path) -> None:
+    from backend.config import compute_action_settings_signature
+    from backend.database import Database
+    from backend.scan_manager import ScanManager, ScanState
+
+    prof = get_builtin_profiles()[0].model_copy(deep=True)
+    sig_heic85 = compute_action_settings_signature("photo_convert", prof, 0.0)
+    prof_heic70 = prof.model_copy(deep=True)
+    prof_heic70.photo.quality = 70
+    sig_heic70 = compute_action_settings_signature("photo_convert", prof_heic70, 0.0)
+    assert sig_heic85 != sig_heic70
+
+    db = Database(tmp_path / "skip_track.db")
+    jid = db.create_job("internal", "UserA", prof.id, False, 3)
+
+    # Record a skipped item under HEIC Q85 + a legacy minimal-savings skip (empty sig) + a converted item
+    db.record_asset(
+        {
+            "job_id": jid,
+            "mode": "internal",
+            "action_type": "photo_convert",
+            "user_or_share": "UserA",
+            "profile_id": prof.id,
+            "settings_sig": sig_heic85,
+            "original_id": "asset-larger",
+            "original_path": "larger.jpg",
+            "status": "skipped",
+            "dry_run": False,
+            "error_log": "Skipped (converted file is 6.8% larger than original — kept original)",
+        }
+    )
+    db.record_asset(
+        {
+            "job_id": jid,
+            "mode": "internal",
+            "action_type": "photo_convert",
+            "user_or_share": "UserA",
+            "profile_id": prof.id,
+            "settings_sig": "",
+            "original_id": "asset-legacy-min",
+            "original_path": "legacy_min.jpg",
+            "status": "skipped",
+            "dry_run": False,
+            "error_log": "Skipped (minimal savings: 4.0% < 10.0%)",
+        }
+    )
+    db.record_asset(
+        {
+            "job_id": jid,
+            "mode": "internal",
+            "action_type": "photo_convert",
+            "user_or_share": "UserA",
+            "profile_id": prof.id,
+            "settings_sig": sig_heic85,
+            "original_id": "asset-done",
+            "original_path": "done.jpg",
+            "status": "success",
+            "dry_run": False,
+        }
+    )
+
+    # Same settings -> asset-larger is remembered as skipped; asset-legacy-min is re-checked under 0% rule
+    prior = db.get_prior_resolution(
+        "internal",
+        original_id="asset-larger",
+        action_type="photo_convert",
+        profile_id=prof.id,
+        settings_sig=sig_heic85,
+        min_savings_percent=0.0,
+    )
+    assert prior is not None and prior["status"] == "skipped"
+    assert (
+        db.get_prior_resolution(
+            "internal",
+            original_id="asset-legacy-min",
+            action_type="photo_convert",
+            profile_id=prof.id,
+            settings_sig=sig_heic85,
+            min_savings_percent=0.0,
+        )
+        is None
+    )
+
+    # Changed quality (Q70) -> asset-larger becomes eligible again!
+    assert (
+        db.get_prior_resolution(
+            "internal",
+            original_id="asset-larger",
+            action_type="photo_convert",
+            profile_id=prof.id,
+            settings_sig=sig_heic70,
+            min_savings_percent=0.0,
+        )
+        is None
+    )
+
+    # ScanManager hides asset-larger and asset-done by default, keeping asset-new & asset-legacy-min
+    mgr = ScanManager(db=db)
+    raw_cands = [
+        {"id": "asset-larger", "user_name": "UserA", "original_path": "larger.jpg", "media_type": "photo", "eligible_convert": True, "eligible_live_strip": False},
+        {"id": "asset-done", "user_name": "UserA", "original_path": "done.jpg", "media_type": "photo", "eligible_convert": True, "eligible_live_strip": False},
+        {"id": "asset-legacy-min", "user_name": "UserA", "original_path": "legacy_min.jpg", "media_type": "photo", "eligible_convert": True, "eligible_live_strip": False},
+        {"id": "asset-new", "user_name": "UserA", "original_path": "new.jpg", "media_type": "photo", "eligible_convert": True, "eligible_live_strip": False},
+    ]
+    st_default = ScanState(mode="internal")
+    filtered = mgr._filter_resolved_candidates(st_default, raw_cands, "internal", prof, 0.0, include_previously_skipped=False)
+    assert [c["id"] for c in filtered] == ["asset-legacy-min", "asset-new"]
+    assert st_default.skipped_history_count == 2
+
+    # When include_previously_skipped=True, asset-larger surfaces with badge info while asset-done stays hidden
+    st_inc = ScanState(mode="internal")
+    filtered_inc = mgr._filter_resolved_candidates(st_inc, [dict(c) for c in raw_cands], "internal", prof, 0.0, include_previously_skipped=True)
+    assert [c["id"] for c in filtered_inc] == ["asset-larger", "asset-legacy-min", "asset-new"]
+    assert filtered_inc[0]["previously_skipped"] is True
+    assert "6.8% larger" in filtered_inc[0]["skip_reason"]
+    assert st_inc.skipped_history_count == 1
+    db.close()

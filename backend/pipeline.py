@@ -21,6 +21,7 @@ from backend.config import (
     LoadGuardConfig,
     RootConfig,
     build_output_filename,
+    compute_action_settings_signature,
     resolve_admin_immich_credentials,
 )
 from backend.database import Database
@@ -383,18 +384,30 @@ class PipelineManager:
                 eff_profile = cfg.resolve_item_profile(
                     mode, item, profile, use_instance_profiles=use_instance_profiles
                 )
-                # Resume check (skip items already completed in a real run)
+                # Resume check (skip items already completed or previously skipped under same settings)
                 if item.get("eligible_live_strip") and (eff_profile.live_photo.policy == "strip" or strip_live_only):
                     action_type = "android_motion_strip" if item.get("is_android_motion_photo") else "live_photo_strip"
                 else:
                     action_type = "video_convert" if item.get("media_type") == "video" else "photo_convert"
-                if not dry_run and self.db.is_already_processed(
-                    mode=mode,
-                    original_id=item.get("id", "") if mode == "internal" else "",
-                    original_path=item.get("original_path", ""),
-                    action_type=action_type,
-                    user_or_share=item.get("user_name") or item.get("source_name") or "",
-                ):
+                settings_sig = compute_action_settings_signature(
+                    action_type, eff_profile, cfg.performance.min_savings_percent
+                )
+                prior_res = (
+                    None
+                    if dry_run
+                    else self.db.get_prior_resolution(
+                        mode=mode,
+                        original_id=item.get("id", "") if mode == "internal" else "",
+                        original_path=item.get("original_path", ""),
+                        action_type=action_type,
+                        user_or_share=item.get("user_name") or item.get("source_name") or "",
+                        profile_id=eff_profile.id,
+                        settings_sig=settings_sig,
+                        min_savings_percent=cfg.performance.min_savings_percent,
+                        include_skipped=not bool(item.get("previously_skipped")),
+                    )
+                )
+                if prior_res:
                     self.state.processed += 1
                     self.state.skipped += 1
                     self._mark_worker_outcome(
@@ -404,10 +417,10 @@ class PipelineManager:
                         action_type=action_type,
                         original_path=item.get("original_path", ""),
                         original_size=int(item.get("size_bytes", 0)),
-                        reason="Already optimized in a previous run",
+                        reason=prior_res["reason"],
                         user_or_share=item.get("user_name") or item.get("source_name") or "",
                     )
-                    await self.log("info", f"Resume skip (already processed): {worker.asset_name}")
+                    await self.log("info", f"Resume skip ({prior_res['reason']}): {worker.asset_name}")
                     await self.emit_state()
                     return
 
@@ -906,6 +919,9 @@ class PipelineManager:
                             "action_type": "video_convert",
                             "user_or_share": user.name,
                             "profile_id": profile.id,
+                            "settings_sig": compute_action_settings_signature(
+                                "video_convert", profile, cfg.performance.min_savings_percent
+                            ),
                             "original_id": asset_id,
                             "original_path": filename,
                             "original_size": orig_size,
@@ -985,6 +1001,9 @@ class PipelineManager:
                         "action_type": f"{media_type}_convert",
                         "user_or_share": user.name,
                         "profile_id": profile.id,
+                        "settings_sig": compute_action_settings_signature(
+                            f"{media_type}_convert", profile, cfg.performance.min_savings_percent
+                        ),
                         "original_id": asset_id,
                         "original_path": filename,
                         "original_size": orig_size,
@@ -1328,6 +1347,9 @@ class PipelineManager:
                             "action_type": "video_convert",
                             "user_or_share": ext_cfg.name,
                             "profile_id": profile.id,
+                            "settings_sig": compute_action_settings_signature(
+                                "video_convert", profile, cfg.performance.min_savings_percent
+                            ),
                             "original_path": rel_path,
                             "original_size": orig_size,
                             "status": "skipped",
@@ -1406,6 +1428,9 @@ class PipelineManager:
                         "action_type": f"{media_type}_convert",
                         "user_or_share": ext_cfg.name,
                         "profile_id": profile.id,
+                        "settings_sig": compute_action_settings_signature(
+                            f"{media_type}_convert", profile, cfg.performance.min_savings_percent
+                        ),
                         "original_path": rel_path,
                         "original_size": orig_size,
                         "new_size": new_size,

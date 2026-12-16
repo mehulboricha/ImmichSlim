@@ -213,10 +213,12 @@ export default function App() {
   const [internalInstance, setInternalInstance] = useState('all');
   const [internalUser, setInternalUser] = useState('all');
   const [internalMediaFilter, setInternalMediaFilter] = useState('all');
+  const [internalIncludeSkipped, setInternalIncludeSkipped] = useState(false);
   const [internalSelectedIds, setInternalSelectedIds] = useState<Set<string>>(new Set());
 
   const [externalSourceId, setExternalSourceId] = useState('all');
   const [externalMediaFilter, setExternalMediaFilter] = useState('all');
+  const [externalIncludeSkipped, setExternalIncludeSkipped] = useState(false);
   const [externalSelectedIds, setExternalSelectedIds] = useState<Set<string>>(new Set());
 
   const [visualTarget, setVisualTarget] = useState<{ item: CandidateItem; profileId: string } | null>(null);
@@ -461,6 +463,8 @@ export default function App() {
               onSelectUser={setInternalUser}
               mediaFilter={internalMediaFilter}
               onSelectMediaFilter={setInternalMediaFilter}
+              includePreviouslySkipped={internalIncludeSkipped}
+              onToggleIncludePreviouslySkipped={setInternalIncludeSkipped}
               selectedIds={internalSelectedIds}
               onChangeSelectedIds={setInternalSelectedIds}
               onStartScan={async () => {
@@ -470,6 +474,7 @@ export default function App() {
                   user_id: internalUser,
                   media_filter: internalMediaFilter,
                   profile_id: '__instance__',
+                  include_previously_skipped: internalIncludeSkipped,
                 });
                 if (res?.scan) {
                   setScanStates((prev) => ({ ...prev, internal: res.scan }));
@@ -506,6 +511,8 @@ export default function App() {
               onSelectSourceId={setExternalSourceId}
               mediaFilter={externalMediaFilter}
               onSelectMediaFilter={setExternalMediaFilter}
+              includePreviouslySkipped={externalIncludeSkipped}
+              onToggleIncludePreviouslySkipped={setExternalIncludeSkipped}
               selectedIds={externalSelectedIds}
               onChangeSelectedIds={setExternalSelectedIds}
               onStartScan={async () => {
@@ -514,6 +521,7 @@ export default function App() {
                   source_id: externalSourceId || 'all',
                   media_filter: externalMediaFilter,
                   profile_id: '__instance__',
+                  include_previously_skipped: externalIncludeSkipped,
                 });
                 if (res?.scan) {
                   setScanStates((prev) => ({ ...prev, external: res.scan }));

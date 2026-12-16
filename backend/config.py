@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import os
 import secrets
 import uuid
@@ -99,6 +101,33 @@ class ConversionProfile(BaseModel):
     photo: PhotoConversionOptions = Field(default_factory=PhotoConversionOptions)
     video: VideoConversionOptions = Field(default_factory=VideoConversionOptions)
     live_photo: LivePhotoOptions = Field(default_factory=LivePhotoOptions)
+
+
+def compute_action_settings_signature(
+    action_type: str,
+    profile: ConversionProfile,
+    min_savings_percent: float = 0.0,
+) -> str:
+    """Stable short hash of effective conversion options for skip-tracking."""
+    if action_type == "photo_convert":
+        payload: dict[str, Any] = {
+            "action": action_type,
+            "photo": profile.photo.model_dump(mode="json"),
+            "min_savings_percent": round(float(min_savings_percent), 4),
+        }
+    elif action_type == "video_convert":
+        payload = {
+            "action": action_type,
+            "video": profile.video.model_dump(mode="json"),
+            "min_savings_percent": round(float(min_savings_percent), 4),
+        }
+    else:
+        payload = {
+            "action": action_type,
+            "live_photo": profile.live_photo.model_dump(mode="json"),
+        }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def get_builtin_profiles() -> list[ConversionProfile]:

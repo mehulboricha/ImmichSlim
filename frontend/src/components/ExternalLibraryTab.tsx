@@ -31,6 +31,8 @@ interface ExternalLibraryTabProps {
   onSelectSourceId: (id: string) => void;
   mediaFilter: string;
   onSelectMediaFilter: (f: string) => void;
+  includePreviouslySkipped: boolean;
+  onToggleIncludePreviouslySkipped: (v: boolean) => void;
   selectedIds: Set<string>;
   onChangeSelectedIds: React.Dispatch<React.SetStateAction<Set<string>>>;
   onStartScan: () => void;
@@ -60,6 +62,8 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
   onSelectSourceId,
   mediaFilter,
   onSelectMediaFilter,
+  includePreviouslySkipped,
+  onToggleIncludePreviouslySkipped,
   selectedIds,
   onChangeSelectedIds,
   onStartScan,
@@ -219,9 +223,22 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
               </button>
             ))}
           </div>
-          <span className="text-[11px] text-slate-400">
-            Profiles, Exclusions, Load Guard &amp; Post-Batch Scan are managed in Settings.
-          </span>
+          <div className="flex items-center gap-3 flex-wrap">
+            <label
+              className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer select-none"
+              title="By default, files already converted or skipped under current settings are hidden on scan."
+            >
+              <input
+                type="checkbox"
+                checked={includePreviouslySkipped}
+                onChange={(e) => onToggleIncludePreviouslySkipped(e.target.checked)}
+              />
+              Show previously skipped files
+            </label>
+            <span className="text-[11px] text-slate-400">
+              Profiles, Exclusions, Load Guard &amp; Post-Batch Scan are managed in Settings.
+            </span>
+          </div>
         </div>
       </div>
 
@@ -238,7 +255,14 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
       {/* Action Buttons */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="text-xs text-slate-400">
-          Found <strong className="text-slate-200">{candidates.length}</strong> items ·{' '}
+          Found <strong className="text-slate-200">{candidates.length}</strong> items
+          {(scanState.skipped_history_count || 0) > 0 && (
+            <>
+              {' '}
+              (<strong>{scanState.skipped_history_count}</strong> previously done/skipped hidden)
+            </>
+          )}{' '}
+          ·{' '}
           <strong className="text-emerald-400">
             {candidates.filter((c) => c.live_verified).length} Double-Verified Live .MOV
           </strong>{' '}
@@ -332,6 +356,13 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300">
                           <AlertTriangle className="w-3.5 h-3.5" />
                           {c.safety_warning}
+                        </span>
+                      ) : c.previously_skipped ? (
+                        <span
+                          title={c.skip_reason || ''}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300"
+                        >
+                          Previously Skipped{c.skip_reason ? ` · ${c.skip_reason}` : ''}
                         </span>
                       ) : (
                         <span className="text-slate-500">—</span>

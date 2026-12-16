@@ -34,6 +34,8 @@ interface InternalLibraryTabProps {
   onSelectUser: (id: string) => void;
   mediaFilter: string;
   onSelectMediaFilter: (f: string) => void;
+  includePreviouslySkipped: boolean;
+  onToggleIncludePreviouslySkipped: (v: boolean) => void;
   selectedIds: Set<string>;
   onChangeSelectedIds: React.Dispatch<React.SetStateAction<Set<string>>>;
   onStartScan: () => void;
@@ -62,6 +64,8 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   onSelectUser,
   mediaFilter,
   onSelectMediaFilter,
+  includePreviouslySkipped,
+  onToggleIncludePreviouslySkipped,
   selectedIds,
   onChangeSelectedIds,
   onStartScan,
@@ -269,25 +273,38 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
             </div>
           </div>
 
-          {/* Media Type Filter */}
-          <div className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-xl border border-slate-800">
-            {[
-              { id: 'all', label: 'All' },
-              { id: 'photos', label: 'Photos' },
-              { id: 'videos', label: 'Videos' },
-              { id: 'hdr', label: 'HDR Videos' },
-              { id: 'live', label: 'Live Photos' },
-            ].map((m) => (
-              <button
-                key={m.id}
-                onClick={() => onSelectMediaFilter(m.id)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
-                  mediaFilter === m.id ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
+          {/* Media Type Filter & Skip Toggle */}
+          <div className="flex flex-col items-end gap-2">
+            <div className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-xl border border-slate-800">
+              {[
+                { id: 'all', label: 'All' },
+                { id: 'photos', label: 'Photos' },
+                { id: 'videos', label: 'Videos' },
+                { id: 'hdr', label: 'HDR Videos' },
+                { id: 'live', label: 'Live Photos' },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  onClick={() => onSelectMediaFilter(m.id)}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                    mediaFilter === m.id ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            <label
+              className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer select-none"
+              title="By default, files already converted or skipped under current settings are hidden on scan."
+            >
+              <input
+                type="checkbox"
+                checked={includePreviouslySkipped}
+                onChange={(e) => onToggleIncludePreviouslySkipped(e.target.checked)}
+              />
+              Show previously skipped files
+            </label>
           </div>
         </div>
       </div>
@@ -306,7 +323,14 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2 text-xs text-slate-300">
           <span>
-            <strong>{candidates.length}</strong> eligible · Live .MOV reclaimable:{' '}
+            <strong>{candidates.length}</strong> eligible
+            {(scanState.skipped_history_count || 0) > 0 && (
+              <span className="text-slate-400">
+                {' '}
+                (<strong>{scanState.skipped_history_count}</strong> previously done/skipped hidden)
+              </span>
+            )}{' '}
+            · Live .MOV reclaimable:{' '}
             <strong className="text-amber-300">{formatBytes(liveMovBytes)}</strong>
           </span>
           {candidates.length > 0 && (
@@ -402,7 +426,15 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
                       <Square className="w-5 h-5 text-slate-300 bg-slate-950/60 rounded" />
                     )}
                   </div>
-                  {c.is_live_photo && (
+                  {c.previously_skipped && (
+                    <span
+                      title={c.skip_reason || 'Previously skipped with same settings'}
+                      className="absolute bottom-2 left-2 px-2 py-0.5 rounded-full bg-amber-500/90 text-slate-950 text-[10px] font-bold"
+                    >
+                      PREV SKIPPED
+                    </span>
+                  )}
+                  {c.is_live_photo && !c.previously_skipped && (
                     <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-full bg-amber-500/90 text-slate-950 text-[10px] font-bold">
                       LIVE · {formatBytes(c.live_photo_video_size || 0)} .MOV
                     </span>

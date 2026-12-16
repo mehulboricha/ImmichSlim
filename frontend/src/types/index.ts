@@ -292,6 +292,8 @@ export interface CandidateItem {
   has_sidecar?: boolean;
   rating?: number | null;
   camera?: string;
+  previously_skipped?: boolean;
+  skip_reason?: string;
 }
 
 export interface HistoryRecord {
@@ -343,5 +345,6 @@ export interface ScanState {
   live_mov_reclaimable_bytes: number;
   live_verified_count: number;
   live_warning_count: number;
+  skipped_history_count?: number;
   errors: any[];
 }

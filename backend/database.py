@@ -92,7 +92,8 @@ class Database:
                     dry_run INTEGER NOT NULL DEFAULT 0,
                     error_log TEXT DEFAULT '',
                     created_at TEXT NOT NULL,
-                    undone INTEGER NOT NULL DEFAULT 0
+                    undone INTEGER NOT NULL DEFAULT 0,
+                    settings_sig TEXT DEFAULT ''
                 );
                 """
             )
@@ -119,6 +120,7 @@ class Database:
                 "ALTER TABLE jobs ADD COLUMN undone INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE jobs ADD COLUMN report_json TEXT DEFAULT '{}'",
                 "ALTER TABLE asset_history ADD COLUMN undone INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE asset_history ADD COLUMN settings_sig TEXT DEFAULT ''",
             ):
                 try:
                     cur.execute(stmt)
@@ -199,8 +201,8 @@ class Database:
                     hdr_flag, hdr_format, live_photo_paired_still, live_photo_duration_sec,
                     codec, encoder, encoding_fps,
                     original_meta_json, new_meta_json,
-                    status, dry_run, error_log, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, dry_run, error_log, created_at, settings_sig
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.get("job_id", ""),
@@ -228,10 +230,129 @@ class Database:
                     int(bool(record.get("dry_run", False))),
                     record.get("error_log", ""),
                     record.get("created_at") or _utc_now_iso(),
+                    record.get("settings_sig", ""),
                 ),
             )
             self._conn.commit()
             return int(cur.lastrowid)
+
+    @staticmethod
+    def _skip_row_matches_settings(
+        row_profile_id: str,
+        row_settings_sig: str,
+        row_error_log: str,
+        profile_id: str,
+        settings_sig: str,
+        min_savings_percent: float,
+    ) -> bool:
+        if settings_sig and row_settings_sig:
+            return row_settings_sig == settings_sig
+        # Legacy rows recorded before settings_sig existed:
+        # match profile_id, except allow re-checking old "minimal savings" skips when min_savings_percent is now 0.
+        if profile_id and row_profile_id and row_profile_id != profile_id:
+            return False
+        if min_savings_percent <= 0 and "minimal savings" in (row_error_log or "").lower():
+            return False
+        return True
+
+    def get_prior_resolution(
+        self,
+        mode: str,
+        original_id: str = "",
+        original_path: str = "",
+        action_type: str = "",
+        user_or_share: str = "",
+        profile_id: str = "",
+        settings_sig: str = "",
+        min_savings_percent: float = 0.0,
+        include_skipped: bool = True,
+    ) -> dict[str, str] | None:
+        """Return prior resolution ('success' or matching 'skipped') from non-dry-run history."""
+        with self._lock:
+            rows: list[sqlite3.Row] = []
+            if original_id:
+                rows = self._conn.execute(
+                    """
+                    SELECT status, profile_id, settings_sig, error_log FROM asset_history
+                    WHERE mode = ? AND original_id = ? AND action_type = ?
+                      AND status IN ('success', 'skipped') AND dry_run = 0 AND undone = 0
+                    ORDER BY id DESC LIMIT 10
+                    """,
+                    (mode, original_id, action_type),
+                ).fetchall()
+            if not rows and original_path:
+                if user_or_share:
+                    rows = self._conn.execute(
+                        """
+                        SELECT status, profile_id, settings_sig, error_log FROM asset_history
+                        WHERE mode = ? AND user_or_share = ? AND original_path = ? AND action_type = ?
+                          AND status IN ('success', 'skipped') AND dry_run = 0 AND undone = 0
+                        ORDER BY id DESC LIMIT 10
+                        """,
+                        (mode, user_or_share, original_path, action_type),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT status, profile_id, settings_sig, error_log FROM asset_history
+                        WHERE mode = ? AND original_path = ? AND action_type = ?
+                          AND status IN ('success', 'skipped') AND dry_run = 0 AND undone = 0
+                        ORDER BY id DESC LIMIT 10
+                        """,
+                        (mode, original_path, action_type),
+                    ).fetchall()
+
+            for row in rows:
+                if row["status"] == "success":
+                    return {"status": "success", "reason": "Already optimized in a previous run"}
+            if include_skipped:
+                for row in rows:
+                    if row["status"] == "skipped" and self._skip_row_matches_settings(
+                        row["profile_id"] or "",
+                        row["settings_sig"] or "",
+                        row["error_log"] or "",
+                        profile_id,
+                        settings_sig,
+                        min_savings_percent,
+                    ):
+                        detail = row["error_log"] or "Previously skipped with same settings"
+                        return {"status": "skipped", "reason": f"Previously skipped ({detail})"}
+        return None
+
+    def load_resolved_index(
+        self,
+        mode: str,
+    ) -> tuple[dict[tuple[str, str], list[dict[str, str]]], dict[tuple[str, str, str], list[dict[str, str]]]]:
+        """Batch-load prior real successes & skips for fast scan filtering."""
+        by_id: dict[tuple[str, str], list[dict[str, str]]] = {}
+        by_path: dict[tuple[str, str, str], list[dict[str, str]]] = {}
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT original_id, original_path, user_or_share, action_type,
+                       status, profile_id, settings_sig, error_log
+                FROM asset_history
+                WHERE mode = ? AND status IN ('success', 'skipped') AND dry_run = 0 AND undone = 0
+                ORDER BY id DESC
+                """,
+                (mode,),
+            ).fetchall()
+        for r in rows:
+            entry = {
+                "status": r["status"] or "",
+                "profile_id": r["profile_id"] or "",
+                "settings_sig": r["settings_sig"] or "",
+                "error_log": r["error_log"] or "",
+            }
+            oid = r["original_id"] or ""
+            opath = r["original_path"] or ""
+            ush = r["user_or_share"] or ""
+            act = r["action_type"] or ""
+            if oid:
+                by_id.setdefault((oid, act), []).append(entry)
+            if opath:
+                by_path.setdefault((ush, opath, act), []).append(entry)
+        return by_id, by_path
 
     def is_already_processed(
         self,
@@ -240,45 +361,26 @@ class Database:
         original_path: str = "",
         action_type: str = "",
         user_or_share: str = "",
+        profile_id: str = "",
+        settings_sig: str = "",
+        min_savings_percent: float = 0.0,
+        include_skipped: bool = True,
     ) -> bool:
-        """Check if a real (non-dry-run) run already succeeded for this asset."""
-        with self._lock:
-            if original_id:
-                row = self._conn.execute(
-                    """
-                    SELECT 1 FROM asset_history
-                    WHERE mode = ? AND original_id = ? AND action_type = ?
-                      AND status = 'success' AND dry_run = 0 AND undone = 0
-                    LIMIT 1
-                    """,
-                    (mode, original_id, action_type),
-                ).fetchone()
-                if row:
-                    return True
-            if original_path:
-                if user_or_share:
-                    row = self._conn.execute(
-                        """
-                        SELECT 1 FROM asset_history
-                        WHERE mode = ? AND user_or_share = ? AND original_path = ? AND action_type = ?
-                          AND status = 'success' AND dry_run = 0 AND undone = 0
-                        LIMIT 1
-                        """,
-                        (mode, user_or_share, original_path, action_type),
-                    ).fetchone()
-                else:
-                    row = self._conn.execute(
-                        """
-                        SELECT 1 FROM asset_history
-                        WHERE mode = ? AND original_path = ? AND action_type = ?
-                          AND status = 'success' AND dry_run = 0 AND undone = 0
-                        LIMIT 1
-                        """,
-                        (mode, original_path, action_type),
-                    ).fetchone()
-                if row:
-                    return True
-        return False
+        """Check if a real (non-dry-run) run already succeeded or skipped for this asset."""
+        return (
+            self.get_prior_resolution(
+                mode=mode,
+                original_id=original_id,
+                original_path=original_path,
+                action_type=action_type,
+                user_or_share=user_or_share,
+                profile_id=profile_id,
+                settings_sig=settings_sig,
+                min_savings_percent=min_savings_percent,
+                include_skipped=include_skipped,
+            )
+            is not None
+        )
 
     def query_history(
         self,
