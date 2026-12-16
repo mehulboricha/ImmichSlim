@@ -722,3 +722,35 @@ def test_smb_walk_files_preserves_cache_and_reads_smb_info() -> None:
     assert isinstance(seen_caches[0], dict)
     assert len(reset_calls) == 1
     assert reset_calls[0] is seen_caches[0]
+
+
+def test_external_scan_unpaired_mov_does_not_raise_safety_warning_keyerror(tmp_path: Path) -> None:
+    import os
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from backend.config import ExternalSourceConfig
+    from backend.external_source import check_external_live_photo_safety, scan_external_candidates
+
+    src_dir = tmp_path / "ext"
+    src_dir.mkdir()
+    mov_file = src_dir / "STANDALONE_TRIP.MOV"
+    mov_file.write_bytes(b"fake mov bytes")
+    old_ts = datetime(2022, 1, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(mov_file, (old_ts, old_ts))
+
+    src = ExternalSourceConfig(name="Local", source_type="volume", volume_path=str(src_dir))
+    prof = get_builtin_profiles()[0].model_copy(deep=True)
+    cands = scan_external_candidates(src, global_age_days=365, profile=prof, temp_dir=tmp_path / ".temp")
+    assert len(cands) == 1
+    assert cands[0]["filename"] == "STANDALONE_TRIP.MOV"
+    assert cands[0]["safety_warning"] == ""
+
+    res = check_external_live_photo_safety(
+        mov_entry=SimpleNamespace(name="OTHER.jpg", rel_path="OTHER.jpg"),
+        folder_entries={},
+        paired_extensions=[".jpg"],
+        max_duration_sec=5.0,
+        duration_probe_fn=lambda _: 1.0,
+    )
+    assert res["safety_warning"] == ""

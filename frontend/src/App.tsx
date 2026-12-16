@@ -453,7 +453,6 @@ export default function App() {
               instances={config.immich_instances || []}
               profiles={profiles}
               activeProfileId={config.app.active_profile_id}
-              globalAgeDays={config.performance.global_age_days}
               dryRun={config.app.dry_run}
               scanState={scanStates.internal}
               instanceLoads={pipeline.instance_loads}
@@ -503,7 +502,6 @@ export default function App() {
               instances={config.immich_instances || []}
               profiles={profiles}
               activeProfileId={config.app.active_profile_id}
-              globalAgeDays={config.performance.global_age_days}
               dryRun={config.app.dry_run}
               scanState={scanStates.external}
               instanceLoads={pipeline.instance_loads}

@@ -23,7 +23,6 @@ interface ExternalLibraryTabProps {
   instances: ImmichInstanceConfig[];
   profiles: ConversionProfile[];
   activeProfileId: string;
-  globalAgeDays: number;
   dryRun: boolean;
   scanState: ScanState;
   instanceLoads?: InstanceLoadReading[];
@@ -54,7 +53,6 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
   instances,
   profiles,
   activeProfileId,
-  globalAgeDays,
   dryRun,
   scanState,
   instanceLoads,
@@ -131,9 +129,6 @@ export const ExternalLibraryTab: React.FC<ExternalLibraryTabProps> = ({
           <h1 className="text-xl font-bold text-white flex items-center gap-2">
             <FolderOpen className="w-5 h-5 text-cyan-400" /> External Library (SMB / Mounted Volume)
           </h1>
-          <p className="text-xs text-slate-400">
-            Double-verified Live Photo pairing + ffprobe safety · Using Profiles &amp; Age rules configured in Settings (Global Age: {globalAgeDays}d)
-          </p>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">

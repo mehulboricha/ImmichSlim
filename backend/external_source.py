@@ -1094,7 +1094,7 @@ def check_external_live_photo_safety(
     """
     ext = Path(mov_entry.name).suffix.lower()
     if ext != ".mov":
-        return {"is_paired": False, "is_verified_live_photo": False}
+        return {"is_paired": False, "is_verified_live_photo": False, "safety_badge": "", "safety_warning": ""}
 
     stem_lower = Path(mov_entry.name).stem.lower()
     allowed_stills = {e.lower() for e in paired_extensions}
@@ -1107,7 +1107,7 @@ def check_external_live_photo_safety(
             break
 
     if paired_still_entry is None:
-        return {"is_paired": False, "is_verified_live_photo": False}
+        return {"is_paired": False, "is_verified_live_photo": False, "safety_badge": "", "safety_warning": ""}
 
     # Check 2: Duration guard via ffprobe
     duration_sec = float(duration_probe_fn(mov_entry))
@@ -1230,7 +1230,7 @@ def scan_external_candidates(
         if media_filter == "videos" and media_kind != "video":
             continue
         if media_filter == "live" and not (
-            live_info["is_verified_live_photo"] or live_info["safety_warning"] or is_android_motion
+            live_info.get("is_verified_live_photo") or live_info.get("safety_warning") or is_android_motion
         ):
             continue
 
@@ -1295,9 +1295,10 @@ def scan_external_candidates(
 
         # Standard photo or video (including paired .mov that exceeded duration limit -> safety_warning)
         skip_reason = evaluate_profile_skip_reason(entry.name, media_kind, profile)
-        if age_days < global_age_days and not live_info["safety_warning"]:
+        has_safety_warning = bool(live_info.get("safety_warning"))
+        if age_days < global_age_days and not has_safety_warning:
             continue
-        if skip_reason is not None and not live_info["safety_warning"]:
+        if skip_reason is not None and not has_safety_warning:
             continue
 
         candidates.append(

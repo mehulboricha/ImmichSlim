@@ -24,7 +24,6 @@ interface InternalLibraryTabProps {
   instances: ImmichInstanceConfig[];
   profiles: ConversionProfile[];
   activeProfileId: string;
-  globalAgeDays: number;
   dryRun: boolean;
   scanState: ScanState;
   instanceLoads?: InstanceLoadReading[];
@@ -54,7 +53,6 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   instances,
   profiles,
   activeProfileId,
-  globalAgeDays,
   dryRun,
   scanState,
   instanceLoads,
@@ -146,9 +144,6 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
           <h1 className="text-xl font-bold text-white flex items-center gap-2">
             <Cloud className="w-5 h-5 text-indigo-400" /> Internal Library (Immich REST API)
           </h1>
-          <p className="text-xs text-slate-400">
-            Strict internal-only filter · Using Profiles &amp; Age rules configured in Settings (Global Age: {globalAgeDays}d)
-          </p>
         </div>
 
         <div className="flex items-center gap-2">
