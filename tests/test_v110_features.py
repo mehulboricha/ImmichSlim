@@ -368,6 +368,18 @@ def test_smb_share_enum_ndr_parser_and_volume_browser(tmp_path: Path) -> None:
     assert smb_res["kind"] == "folders"
     assert smb_res["entries"] == [{"name": "2024", "rel_path": "Trips/2024"}]
 
+    smb_backend = SmbBackend(
+        ExternalSourceConfig(
+            name="PiNAS",
+            source_type="smb",
+            smb_host="smb://192.168.1.51",
+            smb_share="Seagate",
+            smb_base_path="Backups/OneDrive/Pictures",
+        )
+    )
+    assert smb_backend._unc() == "\\\\192.168.1.51\\Seagate\\Backups\\OneDrive\\Pictures"
+    assert smb_backend._unc("2024/IMG_1.heic") == "\\\\192.168.1.51\\Seagate\\Backups\\OneDrive\\Pictures\\2024\\IMG_1.heic"
+
     sub_a = tmp_path / "Photos"
     sub_a.mkdir()
     (tmp_path / ".hidden").mkdir()

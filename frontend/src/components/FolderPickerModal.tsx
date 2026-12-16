@@ -89,7 +89,8 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
 
   if (!open) return null;
 
-  const smbBreadcrumbs = curRelPath ? curRelPath.split('/').filter(Boolean) : [];
+  const cleanHost = (source.smb_host || '').trim().replace(/^(smb|cifs):\/\//i, '').replace(/^[/\\]+|[/\\]+$/g, '');
+  const smbBreadcrumbs = curRelPath ? curRelPath.replace(/\\/g, '/').split('/').filter(Boolean) : [];
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
@@ -104,7 +105,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
             )}
             <span>
               {source.source_type === 'smb'
-                ? `Browse SMB Location — ${source.smb_host || 'No Host'}`
+                ? `Browse SMB Location — ${cleanHost || 'No Host'}`
                 : 'Select Mounted Volume / Folder'}
             </span>
           </div>
@@ -187,7 +188,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
                       : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
                   }`}
                 >
-                  Shares ({source.smb_host})
+                  Shares ({cleanHost})
                 </button>
                 {curShare && (
                   <>
@@ -326,7 +327,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
           <div className="text-slate-400 truncate max-w-md font-mono text-[11px]">
             {source.source_type === 'smb'
               ? curShare
-                ? `\\\\${source.smb_host}\\${curShare}${curRelPath ? `\\${curRelPath.replace(/\//g, '\\')}` : ''}`
+                ? `\\\\${cleanHost}\\${curShare}${curRelPath ? `\\${curRelPath.replace(/\//g, '\\')}` : ''}`
                 : 'Select a share first'
               : curVolumePath || '/Volumes'}
           </div>

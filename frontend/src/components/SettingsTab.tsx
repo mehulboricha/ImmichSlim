@@ -467,21 +467,30 @@ const ExternalSourceCard: React.FC<ExternalSourceCardProps> = ({
           </select>
         </div>
         <div className="flex items-end justify-between gap-2">
-          <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer pb-2">
-            <input
-              type="checkbox"
-              checked={s.enabled}
-              onChange={(e) => onChange({ ...s, enabled: e.target.checked })}
-            />
-            On
-          </label>
-          <div className="flex items-center gap-2">
+          <div>
+            <label className="text-slate-400 block mb-1">Source Status</label>
+            <button
+              type="button"
+              onClick={() => onChange({ ...s, enabled: !s.enabled })}
+              title="Enable or pause scanning & processing for this external storage source"
+              className={`inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-medium transition ${
+                s.enabled
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/25'
+                  : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <span className={`w-2 h-2 rounded-full ${s.enabled ? 'bg-emerald-400' : 'bg-slate-500'}`} />
+              {s.enabled ? 'Enabled' : 'Disabled'}
+            </button>
+          </div>
+          <div className="flex items-center gap-2 pb-0.5">
             <button type="button" onClick={runSourceTest} disabled={testingSrc} className="btn-secondary">
               {testingSrc ? 'Testing...' : 'Test & Browse'}
             </button>
             <button
               type="button"
               onClick={onDelete}
+              title="Remove external source"
               className="p-2 rounded-xl bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
             >
               <Trash2 className="w-4 h-4" />

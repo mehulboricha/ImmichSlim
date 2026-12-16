@@ -220,23 +220,44 @@ class VolumeBackend:
         self._resolve_rel(rel_path).unlink(missing_ok=True)
 
 
+def _clean_smb_host(host: str) -> str:
+    h = host.strip()
+    for prefix in ("smb://", "cifs://", "\\\\"):
+        if h.lower().startswith(prefix):
+            h = h[len(prefix) :]
+    return h.strip("/\\").split("/")[0].split("\\")[0].strip()
+
+
+# Cache last working (auth_protocol, require_signing) per (host, port, username)
+_SMB_AUTH_PREFS: dict[tuple[str, int, str], tuple[str, bool]] = {}
+
+
 class SmbBackend:
     """Direct Samba / SMB share backend via smbprotocol."""
 
     def __init__(self, cfg: ExternalSourceConfig) -> None:
         self.cfg = cfg
-        self._auth_protocol: str = "negotiate"
-        self._require_signing: bool = False
+        key = (_clean_smb_host(cfg.smb_host).lower(), int(cfg.smb_port or 445), cfg.smb_username or "")
+        pref_proto, pref_signing = _SMB_AUTH_PREFS.get(key, ("negotiate", False))
+        self._auth_protocol: str = pref_proto
+        self._require_signing: bool = pref_signing
 
     def _unc(self, rel_path: str = "") -> str:
+        clean_host = _clean_smb_host(self.cfg.smb_host)
+        if not clean_host:
+            raise ValueError("SMB host / address is required")
         clean_share = self.cfg.smb_share.strip().strip("/\\")
         if not clean_share:
             raise ValueError("SMB share name is required (use 'Browse Share' or enter a share name)")
-        parts = [self.cfg.smb_host.strip(), clean_share]
+        parts = [clean_host, clean_share]
         if self.cfg.smb_base_path:
-            parts.append(self.cfg.smb_base_path.strip("/\\"))
+            clean_base = self.cfg.smb_base_path.strip("/\\").replace("/", "\\")
+            if clean_base:
+                parts.append(clean_base)
         if rel_path:
-            parts.append(rel_path.strip("/\\").replace("/", "\\"))
+            clean_rel = rel_path.strip("/\\").replace("/", "\\")
+            if clean_rel:
+                parts.append(clean_rel)
         return "\\\\" + "\\".join(p for p in parts if p)
 
     def _register(
@@ -255,7 +276,7 @@ class SmbBackend:
         if fresh and connection_cache is None:
             smbclient.reset_connection_cache(fail_on_error=False)
         smbclient.register_session(
-            self.cfg.smb_host.strip(),
+            _clean_smb_host(self.cfg.smb_host),
             username=self.cfg.smb_username or None,
             password=self.cfg.smb_password or None,
             port=self.cfg.smb_port,
@@ -264,6 +285,63 @@ class SmbBackend:
             connection_cache=connection_cache,
         )
         return smbclient
+
+    def _auth_candidates(self) -> list[tuple[str, bool]]:
+        current = (self._auth_protocol, self._require_signing)
+        defaults = [("negotiate", False), ("ntlm", False), ("negotiate", True), ("ntlm", True)]
+        return [current] + [c for c in defaults if c != current]
+
+    def _remember_auth(self, proto: str, signing: bool) -> None:
+        self._auth_protocol = proto
+        self._require_signing = signing
+        key = (_clean_smb_host(self.cfg.smb_host).lower(), int(self.cfg.smb_port or 445), self.cfg.smb_username or "")
+        _SMB_AUTH_PREFS[key] = (proto, signing)
+
+    def _with_smb_retry(self, fn: Any, *, fresh: bool = False) -> Any:
+        from smbprotocol.exceptions import (
+            AccessDenied,
+            NtStatus,
+            SMBAuthenticationError,
+            SMBOSError,
+        )
+
+        last_exc: Exception | None = None
+        for proto, signing in self._auth_candidates():
+            cache: dict[str, Any] | None = {} if fresh else None
+            try:
+                smbclient = self._register(
+                    fresh=fresh,
+                    auth_protocol=proto,
+                    require_signing=signing,
+                    connection_cache=cache,
+                )
+                result = fn(smbclient, cache)
+                self._remember_auth(proto, signing)
+                return result
+            except SMBOSError as exc:
+                if exc.ntstatus == NtStatus.STATUS_ACCESS_DENIED:
+                    last_exc = exc
+                    fresh = True
+                    continue
+                raise
+            except (AccessDenied, SMBAuthenticationError) as exc:
+                last_exc = exc
+                fresh = True
+                continue
+            except Exception as exc:
+                if "authenticated as a guest" in str(exc):
+                    last_exc = exc
+                    fresh = True
+                    continue
+                raise
+            finally:
+                if cache is not None:
+                    import smbclient as _sc
+
+                    _sc.reset_connection_cache(fail_on_error=False, connection_cache=cache)
+        if last_exc is not None:
+            raise last_exc
+        return None
 
     def _scandir_compat(self, unc: str, *, fresh: bool = False) -> list[Any]:
         from smbprotocol.exceptions import (
@@ -276,7 +354,7 @@ class SmbBackend:
 
         min_dir_access = DirectoryAccessMask.FILE_LIST_DIRECTORY | DirectoryAccessMask.FILE_READ_ATTRIBUTES
         last_exc: Exception | None = None
-        for proto, signing in (("negotiate", False), ("ntlm", False), ("negotiate", True), ("ntlm", True)):
+        for proto, signing in self._auth_candidates():
             cache: dict[str, Any] | None = {} if fresh else None
             try:
                 smbclient = self._register(
@@ -292,20 +370,22 @@ class SmbBackend:
                         raise
                     # Retry without FILE_READ_EA in case share/filesystem ACL denies extended attributes
                     entries = list(smbclient.scandir(unc, desired_access=min_dir_access, connection_cache=cache))
-                self._auth_protocol = proto
-                self._require_signing = signing
+                self._remember_auth(proto, signing)
                 return entries
             except SMBOSError as exc:
                 if exc.ntstatus == NtStatus.STATUS_ACCESS_DENIED:
                     last_exc = exc
+                    fresh = True
                     continue
                 raise
             except (AccessDenied, SMBAuthenticationError) as exc:
                 last_exc = exc
+                fresh = True
                 continue
             except Exception as exc:
                 if "authenticated as a guest" in str(exc):
                     last_exc = exc
+                    fresh = True
                     continue
                 raise
             finally:
@@ -353,11 +433,10 @@ class SmbBackend:
         return nodes
 
     def walk_files(self, exclusions: list[str]) -> list[RemoteFileEntry]:
-        smbclient = self._register()
         files: list[RemoteFileEntry] = []
 
         def _walk(rel_dir: str) -> None:
-            for entry in sorted(smbclient.scandir(self._unc(rel_dir)), key=lambda e: e.name.lower()):
+            for entry in sorted(self._scandir_compat(self._unc(rel_dir)), key=lambda e: e.name.lower()):
                 if entry.name.startswith("._") or entry.name == ".DS_Store":
                     continue
                 child_rel = posixpath.join(rel_dir, entry.name) if rel_dir else entry.name
@@ -366,7 +445,10 @@ class SmbBackend:
                 if entry.is_dir():
                     _walk(child_rel)
                 else:
-                    st = entry.stat()
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
                     files.append(
                         RemoteFileEntry(
                             rel_path=child_rel,
@@ -381,87 +463,113 @@ class SmbBackend:
         return files
 
     def exists(self, rel_path: str) -> bool:
-        smbclient = self._register()
+        unc = self._unc(rel_path)
         try:
-            smbclient.stat(self._unc(rel_path))
+            self._with_smb_retry(lambda sc, c: sc.stat(unc, connection_cache=c))
             return True
         except Exception:
             return False
 
     def copy_to_temp(self, rel_path: str, local_dst: Path) -> None:
-        smbclient = self._register()
-        with smbclient.open_file(self._unc(rel_path), mode="rb") as src_f, local_dst.open("wb") as dst_f:
-            shutil.copyfileobj(src_f, dst_f, length=1024 * 256)
+        unc = self._unc(rel_path)
+
+        def _op(smbclient: Any, cache: dict[str, Any] | None) -> None:
+            with (
+                smbclient.open_file(unc, mode="rb", connection_cache=cache) as src_f,
+                local_dst.open("wb") as dst_f,
+            ):
+                shutil.copyfileobj(src_f, dst_f, length=1024 * 256)
+
+        self._with_smb_retry(_op)
 
     def write_from_temp(self, local_src: Path, rel_path: str) -> None:
-        smbclient = self._register()
         parent = posixpath.dirname(rel_path)
         base = posixpath.basename(rel_path)
-        if parent:
-            smbclient.makedirs(self._unc(parent), exist_ok=True)
         part_rel = posixpath.join(parent, f".{base}.immichslim_part") if parent else f".{base}.immichslim_part"
         expected_size = local_src.stat().st_size
-        try:
-            with local_src.open("rb") as src_f, smbclient.open_file(self._unc(part_rel), mode="wb") as dst_f:
-                shutil.copyfileobj(src_f, dst_f, length=1024 * 256)
-            st = smbclient.stat(self._unc(part_rel))
-            if st.st_size != expected_size:
-                raise OSError(f"SMB size mismatch writing {rel_path}: {st.st_size} != {expected_size}")
-            smbclient.replace(self._unc(part_rel), self._unc(rel_path))
-        except Exception:
+        parent_unc = self._unc(parent) if parent else ""
+        part_unc = self._unc(part_rel)
+        dst_unc = self._unc(rel_path)
+
+        def _op(smbclient: Any, cache: dict[str, Any] | None) -> None:
+            if parent_unc:
+                smbclient.makedirs(parent_unc, exist_ok=True, connection_cache=cache)
             try:
-                smbclient.remove(self._unc(part_rel))
+                with (
+                    local_src.open("rb") as src_f,
+                    smbclient.open_file(part_unc, mode="wb", connection_cache=cache) as dst_f,
+                ):
+                    shutil.copyfileobj(src_f, dst_f, length=1024 * 256)
+                st = smbclient.stat(part_unc, connection_cache=cache)
+                if st.st_size != expected_size:
+                    raise OSError(f"SMB size mismatch writing {rel_path}: {st.st_size} != {expected_size}")
+                smbclient.replace(part_unc, dst_unc, connection_cache=cache)
             except Exception:
-                pass
-            raise
+                try:
+                    smbclient.remove(part_unc, connection_cache=cache)
+                except Exception:
+                    pass
+                raise
+
+        self._with_smb_retry(_op)
 
     def move_to_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str:
-        smbclient = self._register()
         trash_rel = posixpath.join(trash_folder, rel_path)
-        try:
-            smbclient.stat(self._unc(trash_rel))
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-            p = Path(trash_rel)
-            trash_rel = posixpath.join(str(p.parent), f"{p.stem}.{stamp}{p.suffix}")
-        except Exception:
-            pass
-        parent = posixpath.dirname(trash_rel)
-        if parent:
-            smbclient.makedirs(self._unc(parent), exist_ok=True)
-        smbclient.rename(self._unc(rel_path), self._unc(trash_rel))
-        return trash_rel
+        src_unc = self._unc(rel_path)
+
+        def _op(smbclient: Any, cache: dict[str, Any] | None) -> str:
+            nonlocal trash_rel
+            try:
+                smbclient.stat(self._unc(trash_rel), connection_cache=cache)
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+                p_dir = posixpath.dirname(trash_rel)
+                stem, ext = posixpath.splitext(posixpath.basename(trash_rel))
+                stamped = f"{stem}.{stamp}{ext}"
+                trash_rel = posixpath.join(p_dir, stamped) if p_dir else stamped
+            except Exception:
+                pass
+            parent = posixpath.dirname(trash_rel)
+            if parent:
+                smbclient.makedirs(self._unc(parent), exist_ok=True, connection_cache=cache)
+            smbclient.rename(src_unc, self._unc(trash_rel), connection_cache=cache)
+            return trash_rel
+
+        return str(self._with_smb_retry(_op))
 
     def restore_from_mirror_trash(self, rel_path: str, trash_folder: str = "_ImmichSlim_Trash") -> str:
-        smbclient = self._register()
         clean_rel = rel_path[len(trash_folder) + 1 :] if rel_path.startswith(f"{trash_folder}/") else rel_path
         if self.exists(clean_rel):
             raise FileExistsError(f"Restore destination already exists: {clean_rel}")
         trash_rel = posixpath.join(trash_folder, clean_rel)
         parent = posixpath.dirname(clean_rel)
-        if parent:
-            smbclient.makedirs(self._unc(parent), exist_ok=True)
-        smbclient.rename(self._unc(trash_rel), self._unc(clean_rel))
-        return clean_rel
+
+        def _op(smbclient: Any, cache: dict[str, Any] | None) -> str:
+            if parent:
+                smbclient.makedirs(self._unc(parent), exist_ok=True, connection_cache=cache)
+            smbclient.rename(self._unc(trash_rel), self._unc(clean_rel), connection_cache=cache)
+            return clean_rel
+
+        return str(self._with_smb_retry(_op))
 
     def list_mirror_trash(self, trash_folder: str = "_ImmichSlim_Trash") -> list[dict[str, Any]]:
-        smbclient = self._register()
         now_ts = datetime.now(timezone.utc).timestamp()
         items: list[dict[str, Any]] = []
-        try:
-            smbclient.stat(self._unc(trash_folder))
-        except Exception:
+        if not self.exists(trash_folder):
             return []
 
         def _walk_trash(rel_dir: str) -> None:
             full_rel = posixpath.join(trash_folder, rel_dir) if rel_dir else trash_folder
-            for entry in sorted(smbclient.scandir(self._unc(full_rel)), key=lambda e: e.name.lower()):
+            for entry in sorted(self._scandir_compat(self._unc(full_rel)), key=lambda e: e.name.lower()):
                 if entry.name.startswith("._"):
                     continue
                 child_rel = posixpath.join(rel_dir, entry.name) if rel_dir else entry.name
                 if entry.is_dir():
                     _walk_trash(child_rel)
                 else:
-                    st = entry.stat()
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
                     items.append(
                         {
                             "rel_path": child_rel,
@@ -480,19 +588,19 @@ class SmbBackend:
         older_than_days: int | None = None,
         trash_folder: str = "_ImmichSlim_Trash",
     ) -> dict[str, Any]:
-        smbclient = self._register()
         deleted = 0
         freed = 0
         for item in self.list_mirror_trash(trash_folder):
             if older_than_days is None or item["age_days"] >= older_than_days:
-                smbclient.remove(self._unc(posixpath.join(trash_folder, item["rel_path"])))
+                target_unc = self._unc(posixpath.join(trash_folder, item["rel_path"]))
+                self._with_smb_retry(lambda sc, c, u=target_unc: sc.remove(u, connection_cache=c))
                 deleted += 1
                 freed += int(item["size_bytes"])
         return {"deleted_files": deleted, "freed_bytes": freed}
 
     def delete_file(self, rel_path: str) -> None:
-        smbclient = self._register()
-        smbclient.remove(self._unc(rel_path))
+        target_unc = self._unc(rel_path)
+        self._with_smb_retry(lambda sc, c: sc.remove(target_unc, connection_cache=c))
 
 
 def get_storage_backend(cfg: ExternalSourceConfig) -> StorageBackend:
@@ -624,7 +732,7 @@ def list_smb_shares(
     password: str = "",
 ) -> list[dict[str, Any]]:
     """Enumerate visible disk shares on an SMB server over IPC$\\srvsvc."""
-    clean_host = host.strip()
+    clean_host = _clean_smb_host(host)
     if not clean_host:
         raise ValueError("SMB host / address is required")
 
@@ -791,7 +899,7 @@ def browse_smb_directory(
     rel_path: str = "",
 ) -> dict[str, Any]:
     """Browse SMB shares (when share is empty) or subdirectories inside a share."""
-    clean_host = host.strip()
+    clean_host = _clean_smb_host(host)
     clean_share = share.strip().strip("/\\")
     clean_rel = rel_path.strip("/\\").replace("\\", "/")
 
