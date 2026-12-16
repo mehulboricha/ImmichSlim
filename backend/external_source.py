@@ -226,6 +226,7 @@ class SmbBackend:
     def __init__(self, cfg: ExternalSourceConfig) -> None:
         self.cfg = cfg
         self._auth_protocol: str = "negotiate"
+        self._require_signing: bool = False
 
     def _unc(self, rel_path: str = "") -> str:
         clean_share = self.cfg.smb_share.strip().strip("/\\")
@@ -243,11 +244,13 @@ class SmbBackend:
         *,
         fresh: bool = False,
         auth_protocol: str | None = None,
+        require_signing: bool | None = None,
         connection_cache: dict[str, Any] | None = None,
     ) -> Any:
         import smbclient
 
         proto = auth_protocol or self._auth_protocol
+        signing = self._require_signing if require_signing is None else require_signing
         smbclient.ClientConfig(require_secure_negotiate=False)
         if fresh and connection_cache is None:
             smbclient.reset_connection_cache(fail_on_error=False)
@@ -256,38 +259,75 @@ class SmbBackend:
             username=self.cfg.smb_username or None,
             password=self.cfg.smb_password or None,
             port=self.cfg.smb_port,
-            require_signing=False,
+            require_signing=signing,
             auth_protocol=proto,
             connection_cache=connection_cache,
         )
         return smbclient
 
     def _scandir_compat(self, unc: str, *, fresh: bool = False) -> list[Any]:
-        from smbprotocol.exceptions import AccessDenied, SMBAuthenticationError
+        from smbprotocol.exceptions import (
+            AccessDenied,
+            NtStatus,
+            SMBAuthenticationError,
+            SMBOSError,
+        )
         from smbprotocol.open import DirectoryAccessMask
 
         min_dir_access = DirectoryAccessMask.FILE_LIST_DIRECTORY | DirectoryAccessMask.FILE_READ_ATTRIBUTES
         last_exc: Exception | None = None
-        for proto in ("negotiate", "ntlm"):
+        for proto, signing in (("negotiate", False), ("ntlm", False), ("negotiate", True), ("ntlm", True)):
             cache: dict[str, Any] | None = {} if fresh else None
             try:
-                smbclient = self._register(fresh=fresh, auth_protocol=proto, connection_cache=cache)
+                smbclient = self._register(
+                    fresh=fresh,
+                    auth_protocol=proto,
+                    require_signing=signing,
+                    connection_cache=cache,
+                )
                 try:
                     entries = list(smbclient.scandir(unc, connection_cache=cache))
-                except AccessDenied:
+                except (AccessDenied, SMBOSError) as dir_exc:
+                    if isinstance(dir_exc, SMBOSError) and dir_exc.ntstatus != NtStatus.STATUS_ACCESS_DENIED:
+                        raise
                     # Retry without FILE_READ_EA in case share/filesystem ACL denies extended attributes
                     entries = list(smbclient.scandir(unc, desired_access=min_dir_access, connection_cache=cache))
                 self._auth_protocol = proto
+                self._require_signing = signing
                 return entries
+            except SMBOSError as exc:
+                if exc.ntstatus == NtStatus.STATUS_ACCESS_DENIED:
+                    last_exc = exc
+                    continue
+                raise
             except (AccessDenied, SMBAuthenticationError) as exc:
                 last_exc = exc
                 continue
+            except Exception as exc:
+                if "authenticated as a guest" in str(exc):
+                    last_exc = exc
+                    continue
+                raise
             finally:
                 if cache is not None:
                     import smbclient as _sc
 
                     _sc.reset_connection_cache(fail_on_error=False, connection_cache=cache)
         if last_exc is not None:
+            if isinstance(last_exc, AccessDenied) or (
+                isinstance(last_exc, SMBOSError) and last_exc.ntstatus == NtStatus.STATUS_ACCESS_DENIED
+            ):
+                share_hint = self.cfg.smb_share.strip().strip("/\\")
+                mounted_hint = (
+                    f" — or if this share is already mounted in Finder, switch Source Type to "
+                    f'"Mounted Volume" and select /Volumes/{share_hint}'
+                    if platform.system() == "Darwin" and share_hint
+                    else ""
+                )
+                raise PermissionError(
+                    f"SMB server denied access (STATUS_ACCESS_DENIED) to {unc}. "
+                    f"Verify SMB username, password, and read/write permissions for this share{mounted_hint}."
+                ) from last_exc
             raise last_exc
         return []
 
@@ -589,7 +629,7 @@ def list_smb_shares(
         raise ValueError("SMB host / address is required")
 
     from smbprotocol.connection import Connection
-    from smbprotocol.exceptions import AccessDenied, SMBAuthenticationError
+    from smbprotocol.exceptions import AccessDenied, SMBAuthenticationError, SMBException
     from smbprotocol.open import (
         CreateDisposition,
         CreateOptions,
@@ -603,8 +643,8 @@ def list_smb_shares(
     from smbprotocol.tree import TreeConnect
 
     last_exc: Exception | None = None
-    for auth_proto in ("negotiate", "ntlm"):
-        conn = Connection(uuid.uuid4(), clean_host, port, require_signing=False)
+    for auth_proto, req_signing in (("negotiate", False), ("ntlm", False), ("negotiate", True), ("ntlm", True)):
+        conn = Connection(uuid.uuid4(), clean_host, port, require_signing=req_signing)
         conn.connect(timeout=10)
         try:
             try:
@@ -616,7 +656,7 @@ def list_smb_shares(
                     auth_protocol=auth_proto,
                 )
                 sess.connect()
-            except (AccessDenied, SMBAuthenticationError) as exc:
+            except (AccessDenied, SMBAuthenticationError, SMBException) as exc:
                 last_exc = exc
                 continue
 
