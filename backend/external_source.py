@@ -227,28 +227,69 @@ class SmbBackend:
         self.cfg = cfg
 
     def _unc(self, rel_path: str = "") -> str:
-        parts = [self.cfg.smb_host, self.cfg.smb_share]
+        clean_share = self.cfg.smb_share.strip().strip("/\\")
+        if not clean_share:
+            raise ValueError("SMB share name is required (use 'Browse Share' or enter a share name)")
+        parts = [self.cfg.smb_host.strip(), clean_share]
         if self.cfg.smb_base_path:
             parts.append(self.cfg.smb_base_path.strip("/\\"))
         if rel_path:
             parts.append(rel_path.strip("/\\").replace("/", "\\"))
         return "\\\\" + "\\".join(p for p in parts if p)
 
-    def _register(self) -> Any:
+    def _register(
+        self,
+        *,
+        fresh: bool = False,
+        auth_protocol: str = "negotiate",
+        connection_cache: dict[str, Any] | None = None,
+    ) -> Any:
         import smbclient
 
+        smbclient.ClientConfig(require_secure_negotiate=False)
+        if fresh and connection_cache is None:
+            smbclient.reset_connection_cache(fail_on_error=False)
         smbclient.register_session(
-            self.cfg.smb_host,
+            self.cfg.smb_host.strip(),
             username=self.cfg.smb_username or None,
             password=self.cfg.smb_password or None,
             port=self.cfg.smb_port,
             require_signing=False,
+            auth_protocol=auth_protocol,
+            connection_cache=connection_cache,
         )
         return smbclient
 
+    def _scandir_compat(self, unc: str, *, fresh: bool = False) -> list[Any]:
+        from smbprotocol.exceptions import AccessDenied, SMBAuthenticationError
+        from smbprotocol.open import DirectoryAccessMask
+
+        min_dir_access = DirectoryAccessMask.FILE_LIST_DIRECTORY | DirectoryAccessMask.FILE_READ_ATTRIBUTES
+        last_exc: Exception | None = None
+        for proto in ("negotiate", "ntlm"):
+            cache: dict[str, Any] | None = {} if fresh else None
+            try:
+                smbclient = self._register(fresh=fresh, auth_protocol=proto, connection_cache=cache)
+                try:
+                    return list(smbclient.scandir(unc, connection_cache=cache))
+                except AccessDenied:
+                    # Retry without FILE_READ_EA in case share/filesystem ACL denies extended attributes
+                    return list(smbclient.scandir(unc, desired_access=min_dir_access, connection_cache=cache))
+            except (AccessDenied, SMBAuthenticationError) as exc:
+                last_exc = exc
+                continue
+            finally:
+                if cache is not None:
+                    import smbclient as _sc
+
+                    _sc.reset_connection_cache(fail_on_error=False, connection_cache=cache)
+        if last_exc is not None:
+            raise last_exc
+        return []
+
     def test_connection(self) -> dict[str, Any]:
-        smbclient = self._register()
-        entries = list(smbclient.scandir(self._unc()))
+        unc = self._unc()
+        entries = self._scandir_compat(unc, fresh=True)
         return {
             "ok": True,
             "source_type": "smb",
@@ -258,9 +299,8 @@ class SmbBackend:
         }
 
     def list_tree(self, rel_path: str = "", max_depth: int = 2) -> list[dict[str, Any]]:
-        smbclient = self._register()
         nodes: list[dict[str, Any]] = []
-        for entry in sorted(smbclient.scandir(self._unc(rel_path)), key=lambda e: e.name.lower()):
+        for entry in sorted(self._scandir_compat(self._unc(rel_path)), key=lambda e: e.name.lower()):
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
             child_rel = posixpath.join(rel_path, entry.name) if rel_path else entry.name
@@ -439,8 +479,8 @@ def _ndr_read_wstring(buf: bytes, offset: int) -> tuple[str, int]:
     return raw.decode("utf-16-le", errors="replace").rstrip("\x00"), offset
 
 
-def _parse_netr_share_enum_stub(stub: bytes) -> list[dict[str, Any]]:
-    """Parse MS-SRVS NetrShareEnum Level 1 response NDR stub into share dicts."""
+def _parse_netr_share_enum_stub(stub: bytes, level: int = 1) -> list[dict[str, Any]]:
+    """Parse MS-SRVS NetrShareEnum Level 0 or Level 1 response NDR stub into share dicts."""
     if len(stub) < 20:
         raise ValueError("SMB NetrShareEnum response too short")
     _level, _switch, container_ptr, entries_read, buf_ptr = struct.unpack_from("<IIIII", stub, 0)
@@ -452,32 +492,85 @@ def _parse_netr_share_enum_stub(stub: bytes) -> list[dict[str, Any]]:
     (max_count,) = struct.unpack_from("<I", stub, pos)
     pos += 4
     count = min(entries_read, max_count)
-    rows: list[tuple[int, int, int]] = []
-    for _ in range(count):
-        if pos + 12 > len(stub):
-            break
-        rows.append(struct.unpack_from("<III", stub, pos))
-        pos += 12
 
     shares: list[dict[str, Any]] = []
-    for netname_ptr, stype, remark_ptr in rows:
-        name = ""
-        remark = ""
-        if netname_ptr:
-            name, pos = _ndr_read_wstring(stub, pos)
-        if remark_ptr:
-            remark, pos = _ndr_read_wstring(stub, pos)
-        base_type = stype & 0x0FFFFFFF
-        if base_type == 0 and name:  # STYPE_DISKTREE
-            shares.append(
-                {
-                    "name": name,
-                    "remark": remark,
-                    "hidden": name.endswith("$"),
-                }
-            )
+    if level == 0:
+        ptrs: list[int] = []
+        for _ in range(count):
+            if pos + 4 > len(stub):
+                break
+            (netname_ptr,) = struct.unpack_from("<I", stub, pos)
+            ptrs.append(netname_ptr)
+            pos += 4
+        for netname_ptr in ptrs:
+            name = ""
+            if netname_ptr:
+                name, pos = _ndr_read_wstring(stub, pos)
+            if name:
+                shares.append({"name": name, "remark": "", "hidden": name.endswith("$")})
+    else:
+        rows: list[tuple[int, int, int]] = []
+        for _ in range(count):
+            if pos + 12 > len(stub):
+                break
+            rows.append(struct.unpack_from("<III", stub, pos))
+            pos += 12
+
+        for netname_ptr, stype, remark_ptr in rows:
+            name = ""
+            remark = ""
+            if netname_ptr:
+                name, pos = _ndr_read_wstring(stub, pos)
+            if remark_ptr:
+                remark, pos = _ndr_read_wstring(stub, pos)
+            base_type = stype & 0x0FFFFFFF
+            if base_type == 0 and name:  # STYPE_DISKTREE
+                shares.append(
+                    {
+                        "name": name,
+                        "remark": remark,
+                        "hidden": name.endswith("$"),
+                    }
+                )
     non_hidden = [s for s in shares if not s["hidden"]]
     return non_hidden if non_hidden else shares
+
+
+def _rpc_netr_share_enum(pipe: Any, clean_host: str, level: int, call_id: int) -> list[dict[str, Any]]:
+    """Send MS-SRVS NetrShareEnum (opnum=15) at the requested info level and parse shares."""
+    stub = (
+        struct.pack("<I", 0x00020000)
+        + _ndr_encode_wstring(f"\\\\{clean_host}")
+        + struct.pack("<IIIII", level, level, 0x00020004, 0, 0)
+        + struct.pack("<II", 0xFFFFFFFF, 0)
+    )
+    req_ext = struct.pack("<IHH", len(stub), 0, 15)
+    req_hdr = struct.pack(
+        "<BBBBIHHI",
+        5,
+        0,
+        0,
+        0x03,
+        0x00000010,
+        16 + len(req_ext) + len(stub),
+        0,
+        call_id,
+    )
+    pipe.write(req_hdr + req_ext + stub, 0)
+
+    resp_stub_chunks: list[bytes] = []
+    while True:
+        pdu = pipe.read(0, 65536)
+        if len(pdu) < 24:
+            raise RuntimeError("Truncated SMB NetrShareEnum response")
+        ptype = pdu[2]
+        pfc_flags = pdu[3]
+        if ptype == 3:
+            raise RuntimeError(f"SMB SRVSVC NetrShareEnum (level {level}) fault returned by server")
+        resp_stub_chunks.append(pdu[24:])
+        if pfc_flags & 0x02:  # PFC_LAST_FRAG
+            break
+    return _parse_netr_share_enum_stub(b"".join(resp_stub_chunks), level=level)
 
 
 def list_smb_shares(
@@ -492,6 +585,7 @@ def list_smb_shares(
         raise ValueError("SMB host / address is required")
 
     from smbprotocol.connection import Connection
+    from smbprotocol.exceptions import AccessDenied, SMBAuthenticationError
     from smbprotocol.open import (
         CreateDisposition,
         CreateOptions,
@@ -504,93 +598,134 @@ def list_smb_shares(
     from smbprotocol.session import Session
     from smbprotocol.tree import TreeConnect
 
-    conn = Connection(uuid.uuid4(), clean_host, port, require_signing=False)
-    conn.connect(timeout=10)
-    try:
-        sess = Session(conn, username or None, password or None, require_encryption=False)
-        sess.connect()
+    last_exc: Exception | None = None
+    for auth_proto in ("negotiate", "ntlm"):
+        conn = Connection(uuid.uuid4(), clean_host, port, require_signing=False)
+        conn.connect(timeout=10)
         try:
-            tree = TreeConnect(sess, f"\\\\{clean_host}\\IPC$")
-            tree.connect()
             try:
-                pipe = Open(tree, "srvsvc")
-                pipe.create(
-                    ImpersonationLevel.Impersonation,
-                    FilePipePrinterAccessMask.GENERIC_READ | FilePipePrinterAccessMask.GENERIC_WRITE,
-                    FileAttributes.FILE_ATTRIBUTE_NORMAL,
-                    ShareAccess.FILE_SHARE_READ | ShareAccess.FILE_SHARE_WRITE,
-                    CreateDisposition.FILE_OPEN,
-                    CreateOptions.FILE_NON_DIRECTORY_FILE,
+                sess = Session(
+                    conn,
+                    username or None,
+                    password or None,
+                    require_encryption=False,
+                    auth_protocol=auth_proto,
                 )
+                sess.connect()
+            except (AccessDenied, SMBAuthenticationError) as exc:
+                last_exc = exc
+                continue
+
+            mapped_to_guest = bool(username.strip()) and sess.session_key is None
+            try:
+                tree = TreeConnect(sess, f"\\\\{clean_host}\\IPC$")
                 try:
-                    srvsvc_uuid = uuid.UUID("4b324fc8-1670-01d3-1278-5a47bf6ee188").bytes_le
-                    ndr_uuid = uuid.UUID("8a885d04-1ceb-11c9-9fe8-08002b104860").bytes_le
-                    bind_body = (
-                        struct.pack("<HHIB3s", 4280, 4280, 0, 1, b"\x00\x00\x00")
-                        + struct.pack("<HBB", 0, 1, 0)
-                        + srvsvc_uuid
-                        + struct.pack("<HH", 3, 0)
-                        + ndr_uuid
-                        + struct.pack("<HH", 2, 0)
-                    )
-                    bind_hdr = struct.pack(
-                        "<BBBBIHHI",
-                        5,
-                        0,
-                        11,
-                        0x03,
-                        0x00000010,
-                        16 + len(bind_body),
-                        0,
-                        1,
-                    )
-                    pipe.write(bind_hdr + bind_body, 0)
-                    bind_ack = pipe.read(0, 4096)
-                    if len(bind_ack) < 16 or bind_ack[2] != 12:
-                        raise RuntimeError("SMB SRVSVC bind rejected by server")
+                    tree.connect(require_secure_negotiate=False)
+                except AccessDenied as exc:
+                    if mapped_to_guest:
+                        raise PermissionError(
+                            f'SMB server mapped user "{username}" to a Guest/Anonymous session and denied IPC$ access. '
+                            "Verify the SMB username and password."
+                        ) from exc
+                    raise PermissionError(
+                        "SMB authentication succeeded, but the server denied IPC$ share browsing "
+                        "(STATUS_ACCESS_DENIED). Enter the exact Share Name manually above and click Open Share."
+                    ) from exc
 
-                    # NetrShareEnum Level 1 (opnum=15)
-                    stub = (
-                        struct.pack("<I", 0x00020000)
-                        + _ndr_encode_wstring(f"\\\\{clean_host}")
-                        + struct.pack("<IIIII", 1, 1, 0x00020004, 0, 0)
-                        + struct.pack("<II", 0xFFFFFFFF, 0)
+                try:
+                    pipe = Open(tree, "srvsvc")
+                    pipe_masks = (
+                        FilePipePrinterAccessMask.FILE_READ_DATA
+                        | FilePipePrinterAccessMask.FILE_WRITE_DATA
+                        | FilePipePrinterAccessMask.FILE_APPEND_DATA
+                        | FilePipePrinterAccessMask.FILE_READ_ATTRIBUTES,
+                        FilePipePrinterAccessMask.FILE_READ_DATA | FilePipePrinterAccessMask.FILE_WRITE_DATA,
+                        FilePipePrinterAccessMask.GENERIC_READ | FilePipePrinterAccessMask.GENERIC_WRITE,
                     )
-                    req_ext = struct.pack("<IHH", len(stub), 0, 15)
-                    req_hdr = struct.pack(
-                        "<BBBBIHHI",
-                        5,
-                        0,
-                        0,
-                        0x03,
-                        0x00000010,
-                        16 + len(req_ext) + len(stub),
-                        0,
-                        2,
-                    )
-                    pipe.write(req_hdr + req_ext + stub, 0)
-
-                    resp_stub_chunks: list[bytes] = []
-                    while True:
-                        pdu = pipe.read(0, 65536)
-                        if len(pdu) < 24:
-                            raise RuntimeError("Truncated SMB NetrShareEnum response")
-                        ptype = pdu[2]
-                        pfc_flags = pdu[3]
-                        if ptype == 3:
-                            raise RuntimeError("SMB SRVSVC share enumeration fault returned by server")
-                        resp_stub_chunks.append(pdu[24:])
-                        if pfc_flags & 0x02:  # PFC_LAST_FRAG
+                    opened = False
+                    open_exc: Exception | None = None
+                    for mask in pipe_masks:
+                        try:
+                            pipe = Open(tree, "srvsvc")
+                            pipe.create(
+                                ImpersonationLevel.Impersonation,
+                                mask,
+                                FileAttributes.FILE_ATTRIBUTE_NORMAL,
+                                ShareAccess.FILE_SHARE_READ | ShareAccess.FILE_SHARE_WRITE,
+                                CreateDisposition.FILE_OPEN,
+                                CreateOptions.FILE_NON_DIRECTORY_FILE,
+                            )
+                            opened = True
                             break
-                    return _parse_netr_share_enum_stub(b"".join(resp_stub_chunks))
+                        except AccessDenied as exc:
+                            open_exc = exc
+                            continue
+
+                    if not opened:
+                        if mapped_to_guest:
+                            raise PermissionError(
+                                f'SMB server mapped user "{username}" to Guest and denied share enumeration. '
+                                "Verify your SMB username and password."
+                            ) from open_exc
+                        raise PermissionError(
+                            "SMB server denied share-list enumeration on IPC$/srvsvc (STATUS_ACCESS_DENIED). "
+                            "Enter the Share Name manually above and click Open Share."
+                        ) from open_exc
+
+                    try:
+                        srvsvc_uuid = uuid.UUID("4b324fc8-1670-01d3-1278-5a47bf6ee188").bytes_le
+                        ndr_uuid = uuid.UUID("8a885d04-1ceb-11c9-9fe8-08002b104860").bytes_le
+                        bind_body = (
+                            struct.pack("<HHIB3s", 4280, 4280, 0, 1, b"\x00\x00\x00")
+                            + struct.pack("<HBB", 0, 1, 0)
+                            + srvsvc_uuid
+                            + struct.pack("<HH", 3, 0)
+                            + ndr_uuid
+                            + struct.pack("<HH", 2, 0)
+                        )
+                        bind_hdr = struct.pack(
+                            "<BBBBIHHI",
+                            5,
+                            0,
+                            11,
+                            0x03,
+                            0x00000010,
+                            16 + len(bind_body),
+                            0,
+                            1,
+                        )
+                        pipe.write(bind_hdr + bind_body, 0)
+                        bind_ack = pipe.read(0, 4096)
+                        if len(bind_ack) < 16 or bind_ack[2] != 12:
+                            raise RuntimeError("SMB SRVSVC bind rejected by server")
+
+                        try:
+                            return _rpc_netr_share_enum(pipe, clean_host, level=1, call_id=2)
+                        except Exception:
+                            try:
+                                return _rpc_netr_share_enum(pipe, clean_host, level=0, call_id=3)
+                            except AccessDenied as exc:
+                                if mapped_to_guest:
+                                    raise PermissionError(
+                                        f'SMB server mapped user "{username}" to Guest and denied share enumeration. '
+                                        "Verify your SMB username and password."
+                                    ) from exc
+                                raise PermissionError(
+                                    "SMB server denied share-list enumeration (STATUS_ACCESS_DENIED). "
+                                    "Enter the Share Name manually above and click Open Share."
+                                ) from exc
+                    finally:
+                        pipe.close()
                 finally:
-                    pipe.close()
+                    tree.disconnect()
             finally:
-                tree.disconnect()
+                sess.disconnect()
         finally:
-            sess.disconnect()
-    finally:
-        conn.disconnect()
+            conn.disconnect()
+
+    if last_exc is not None:
+        raise last_exc
+    return []
 
 
 def browse_smb_directory(
@@ -616,21 +751,19 @@ def browse_smb_directory(
             "entries": [{"name": s["name"], "remark": s.get("remark", ""), "rel_path": ""} for s in shares],
         }
 
-    import smbclient
-
-    smbclient.register_session(
-        clean_host,
-        username=username or None,
-        password=password or None,
-        port=port,
-        require_signing=False,
+    cfg = ExternalSourceConfig(
+        name="browse",
+        source_type="smb",
+        smb_host=clean_host,
+        smb_port=port,
+        smb_username=username,
+        smb_password=password,
+        smb_share=clean_share,
     )
-    parts = [clean_host, clean_share]
-    if clean_rel:
-        parts.append(clean_rel.replace("/", "\\"))
-    unc = "\\\\" + "\\".join(parts)
+    backend = SmbBackend(cfg)
+    raw_entries = backend._scandir_compat(backend._unc(clean_rel), fresh=True)
     folders: list[dict[str, Any]] = []
-    for entry in sorted(smbclient.scandir(unc), key=lambda e: e.name.lower()):
+    for entry in sorted(raw_entries, key=lambda e: e.name.lower()):
         if not entry.is_dir() or entry.name.startswith(".") or entry.name.startswith("._"):
             continue
         child_rel = posixpath.join(clean_rel, entry.name) if clean_rel else entry.name

@@ -333,6 +333,41 @@ def test_smb_share_enum_ndr_parser_and_volume_browser(tmp_path: Path) -> None:
     shares = _parse_netr_share_enum_stub(bytes(stub))
     assert shares == [{"name": "Photos", "remark": "Family Share", "hidden": False}]
 
+    # Level 0 stub containing Photos and IPC$
+    stub0 = bytearray()
+    stub0 += struct.pack("<IIIIII", 0, 0, 0x00020000, 2, 0x00020004, 2)
+    stub0 += struct.pack("<II", 0x00020008, 0x0002000C)
+    stub0 += _ndr_encode_wstring("Photos")
+    stub0 += _ndr_encode_wstring("IPC$")
+    shares0 = _parse_netr_share_enum_stub(bytes(stub0), level=0)
+    assert shares0 == [{"name": "Photos", "remark": "", "hidden": False}]
+
+    from backend.config import ExternalSourceConfig
+    from backend.external_source import SmbBackend
+
+    try:
+        SmbBackend(
+            ExternalSourceConfig(name="TestNAS", source_type="smb", smb_host="192.168.1.50", smb_share="")
+        ).test_connection()
+        raise AssertionError("Expected ValueError for empty smb_share")
+    except ValueError as exc:
+        assert "SMB share name is required" in str(exc)
+
+    from unittest.mock import MagicMock, patch
+
+    from backend.external_source import browse_smb_directory
+
+    fake_dir = MagicMock()
+    fake_dir.name = "2024"
+    fake_dir.is_dir.return_value = True
+    fake_file = MagicMock()
+    fake_file.name = "IMG_001.jpg"
+    fake_file.is_dir.return_value = False
+    with patch.object(SmbBackend, "_scandir_compat", return_value=[fake_dir, fake_file]):
+        smb_res = browse_smb_directory(host="192.168.1.50", share="Photos", rel_path="Trips")
+    assert smb_res["kind"] == "folders"
+    assert smb_res["entries"] == [{"name": "2024", "rel_path": "Trips/2024"}]
+
     sub_a = tmp_path / "Photos"
     sub_a.mkdir()
     (tmp_path / ".hidden").mkdir()

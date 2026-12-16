@@ -6,6 +6,7 @@ import asyncio
 import copy
 import hmac
 import json
+import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -59,6 +60,8 @@ from backend.power_guard import get_battery_status
 from backend.preflight import check_preflight
 from backend.scheduler import generate_schedule_snippets
 from backend.temp_manager import TempManager
+
+logger = logging.getLogger("immichslim.api")
 
 
 class AppRuntime:
@@ -673,6 +676,7 @@ def test_external_source(source: ExternalSourceConfig) -> dict[str, Any]:
         tree = backend.list_tree(max_depth=2)
         return {**info, "tree": tree}
     except Exception as exc:
+        logger.warning("External test failed (%s): %s", source.source_type, exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -708,6 +712,7 @@ def browse_external_location(req: ExternalBrowseRequest) -> dict[str, Any]:
             )
         return browse_volume_directory(path=req.volume_path)
     except Exception as exc:
+        logger.warning("External browse failed (%s share=%r): %s", req.source_type, req.smb_share, exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

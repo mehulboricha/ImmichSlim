@@ -53,6 +53,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
   const loadSmb = async (share: string, relPath: string) => {
     setLoading(true);
     setError('');
+    setKind(share ? 'folders' : 'shares');
     try {
       const res = await api.browseExternalLocation({
         source_type: 'smb',
@@ -69,6 +70,8 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
       setCurRelPath(res.rel_path ?? relPath);
       setEntries(res.entries || []);
     } catch (e: any) {
+      setEntries([]);
+      setCurShare(share);
       setError(e.message || 'Failed to browse SMB host');
     } finally {
       setLoading(false);
@@ -245,6 +248,12 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
                     placeholder="Or type SMB share name manually if server hides share list..."
                     value={manualShare}
                     onChange={(e) => setManualShare(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && manualShare.trim() && !loading) {
+                        e.preventDefault();
+                        loadSmb(manualShare.trim(), '');
+                      }
+                    }}
                     className="input-field text-xs"
                   />
                   <button
