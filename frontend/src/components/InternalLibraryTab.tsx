@@ -12,7 +12,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import { formatBytes } from '../api/client';
-import type { CandidateItem, ConversionProfile, ImmichInstanceConfig, ScanState } from '../types';
+import type {
+  CandidateItem,
+  ConversionProfile,
+  ImmichInstanceConfig,
+  InstanceLoadReading,
+  ScanState,
+} from '../types';
 
 interface InternalLibraryTabProps {
   instances: ImmichInstanceConfig[];
@@ -21,6 +27,7 @@ interface InternalLibraryTabProps {
   globalAgeDays: number;
   dryRun: boolean;
   scanState: ScanState;
+  instanceLoads?: InstanceLoadReading[];
   selectedInstance: string;
   onSelectInstance: (id: string) => void;
   selectedUser: string;
@@ -48,6 +55,7 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   globalAgeDays,
   dryRun,
   scanState,
+  instanceLoads,
   selectedInstance,
   onSelectInstance,
   selectedUser,
@@ -68,6 +76,9 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
   const candidates = scanState.candidates || [];
   const scanErrors = scanState.errors || [];
   const liveMovBytes = scanState.live_mov_reclaimable_bytes || 0;
+  const activeScanLoad = scanState.current_instance_id
+    ? (instanceLoads || []).find((l) => l.instance_id === scanState.current_instance_id && l.enabled)
+    : undefined;
 
   const enabledInstances = instances.filter((i) => i.enabled);
   const users = instances.flatMap((inst) =>
@@ -157,11 +168,30 @@ export const InternalLibraryTab: React.FC<InternalLibraryTabProps> = ({
               {scanState.message || 'Scanning internal assets in background...'} (continues even if you switch pages)
             </span>
           </div>
-          {scanState.total_targets > 0 && (
-            <span className="font-mono text-[11px] text-indigo-300">
-              {scanState.completed_targets}/{scanState.total_targets} targets · {candidates.length} found
-            </span>
-          )}
+          <div className="flex items-center gap-3 flex-wrap">
+            {activeScanLoad && (
+              <span
+                className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium ${
+                  activeScanLoad.reading.status === 'red'
+                    ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+                    : activeScanLoad.reading.status === 'amber'
+                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                    : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                }`}
+              >
+                {activeScanLoad.instance_name} Load:{' '}
+                <strong>
+                  {activeScanLoad.reading.load_1m !== null ? activeScanLoad.reading.load_1m.toFixed(2) : '—'}
+                </strong>{' '}
+                / {activeScanLoad.threshold.toFixed(1)}
+              </span>
+            )}
+            {scanState.total_targets > 0 && (
+              <span className="font-mono text-[11px] text-indigo-300">
+                {scanState.completed_targets}/{scanState.total_targets} targets · {candidates.length} found
+              </span>
+            )}
+          </div>
         </div>
       )}
 

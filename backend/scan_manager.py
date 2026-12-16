@@ -47,6 +47,8 @@ class ScanState:
     total_targets: int = 0
     completed_targets: int = 0
     current_target: str = ""
+    current_instance_id: str = ""
+    current_instance_name: str = ""
     message: str = ""
     candidates: list[dict[str, Any]] = field(default_factory=list)
     count: int = 0
@@ -81,6 +83,8 @@ class ScanState:
             "total_targets": self.total_targets,
             "completed_targets": self.completed_targets,
             "current_target": self.current_target,
+            "current_instance_id": self.current_instance_id,
+            "current_instance_name": self.current_instance_name,
             "message": self.message,
             "candidates": self.candidates,
             "count": self.count,
@@ -156,6 +160,8 @@ class ScanManager:
 
         for idx, (inst, u) in enumerate(targets, start=1):
             state.current_target = f"{inst.name} · {u.name}"
+            state.current_instance_id = inst.id
+            state.current_instance_name = inst.name
             state.message = f"Scanning {state.current_target} ({idx}/{len(targets)})..."
             if emit_progress:
                 await self._emit()
@@ -180,6 +186,8 @@ class ScanManager:
                 await self._emit()
 
         state.current_target = ""
+        state.current_instance_id = ""
+        state.current_instance_name = ""
         state.status = "completed"
         state.finished_at = datetime.now(timezone.utc).isoformat()
         state.message = f"Completed: {state.count} eligible assets across {len(targets)} user(s)"
@@ -224,7 +232,10 @@ class ScanManager:
 
         loop = asyncio.get_running_loop()
         for idx, src in enumerate(targets, start=1):
+            linked_inst = cfg.get_instance(src.immich_instance_id) if src.immich_instance_id else None
             state.current_target = src.name
+            state.current_instance_id = linked_inst.id if linked_inst else src.id
+            state.current_instance_name = linked_inst.name if linked_inst else src.name
             state.message = f"Scanning {src.name} ({idx}/{len(targets)})..."
             if emit_progress:
                 await self._emit()
@@ -253,6 +264,8 @@ class ScanManager:
                 await self._emit()
 
         state.current_target = ""
+        state.current_instance_id = ""
+        state.current_instance_name = ""
         state.status = "completed"
         state.finished_at = datetime.now(timezone.utc).isoformat()
         state.message = f"Completed: {state.count} eligible items across {len(targets)} source(s)"

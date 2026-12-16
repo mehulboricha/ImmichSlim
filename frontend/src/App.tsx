@@ -258,6 +258,8 @@ export default function App() {
         ...p,
         temp: dashRes.temp || DEFAULT_TEMP,
         load: loadRes.reading || DEFAULT_LOAD,
+        mac_load: loadRes.mac_load || p.mac_load,
+        instance_loads: loadRes.instances || p.instance_loads,
       }));
     } catch {
       // Backend still starting
@@ -341,8 +343,6 @@ export default function App() {
     );
   }
 
-  const activeProfile =
-    profiles.find((p) => p.id === config.app.active_profile_id) || profiles[0];
   const allUsers = (config.immich_instances || []).flatMap((inst) =>
     (inst.users || []).map((u) => ({
       ...u,
@@ -389,12 +389,7 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col bg-obsidian text-slate-100">
       <TopBar
-        load={pipeline.load || DEFAULT_LOAD}
-        loadThreshold={primaryLoadGuard.max_load_threshold}
-        loadGuardEnabled={primaryLoadGuard.enabled}
-        instanceLoads={pipeline.instance_loads}
-        activeProfile={activeProfile}
-        defaultEncoder={preflight?.default_video_encoder || 'hevc_videotoolbox'}
+        macLoad={pipeline.mac_load}
         tempStats={pipeline.temp || stats?.temp || DEFAULT_TEMP}
         dryRun={config.app.dry_run}
         pausedByLoad={pipeline.paused_by_load}
@@ -459,6 +454,7 @@ export default function App() {
               globalAgeDays={config.performance.global_age_days}
               dryRun={config.app.dry_run}
               scanState={scanStates.internal}
+              instanceLoads={pipeline.instance_loads}
               selectedInstance={internalInstance}
               onSelectInstance={setInternalInstance}
               selectedUser={internalUser}
@@ -505,6 +501,7 @@ export default function App() {
               globalAgeDays={config.performance.global_age_days}
               dryRun={config.app.dry_run}
               scanState={scanStates.external}
+              instanceLoads={pipeline.instance_loads}
               selectedSourceId={externalSourceId}
               onSelectSourceId={setExternalSourceId}
               mediaFilter={externalMediaFilter}

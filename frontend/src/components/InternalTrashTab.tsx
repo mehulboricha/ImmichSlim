@@ -232,13 +232,13 @@ export const InternalTrashTab: React.FC<InternalTrashTabProps> = ({ instances })
           </div>
 
           <div className="relative w-full sm:w-64">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               placeholder="Filter trashed files..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="input-field pl-8 text-xs"
+              className="input-field pl-9 text-xs"
             />
           </div>
         </div>

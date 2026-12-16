@@ -26,7 +26,7 @@ from backend.config import (
 from backend.database import Database
 from backend.external_source import get_storage_backend
 from backend.immich_client import ImmichClient
-from backend.load_guard import LoadGuard, LoadReading
+from backend.load_guard import LoadGuard, LoadReading, get_local_host_load
 from backend.media_engine import (
     convert_photo,
     convert_video,
@@ -62,6 +62,9 @@ class WorkerState:
     progress_pct: float = 0.0
     fps: float = 0.0
     status: str = "idle"  # idle | working | paused_load | paused_user | done
+    instance_id: str = ""
+    instance_name: str = ""
+    load_threshold: float = 8.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -72,6 +75,9 @@ class WorkerState:
             "progress_pct": round(self.progress_pct, 1),
             "fps": round(self.fps, 1),
             "status": self.status,
+            "instance_id": self.instance_id,
+            "instance_name": self.instance_name,
+            "load_threshold": self.load_threshold,
         }
 
 
@@ -158,6 +164,7 @@ class PipelineManager:
         data = self.state.to_dict()
         data["temp"] = self.temp_mgr.get_stats()
         data["load"] = self.load_guard.latest.to_dict()
+        data["mac_load"] = get_local_host_load()
         data["instance_loads"] = list(self.load_guard.instance_readings.values())
         await self._broadcast("state", data)
 
@@ -355,6 +362,9 @@ class PipelineManager:
                         inst, user = pair
                         item_lg = inst.load_guard
                         item_label = inst.name
+                        worker.instance_id = inst.id
+                        worker.instance_name = inst.name
+                        worker.load_threshold = item_lg.max_load_threshold
                         item_q_fn = (lambda i=inst: _immich_queue_count(inst=i)) if item_lg.check_immich_jobs else None
                         load_cb = _make_load_cb(item_lg.max_load_threshold, item_label)
                         await self.load_guard.wait_if_overloaded(
@@ -385,6 +395,9 @@ class PipelineManager:
                         linked_inst = cfg.get_instance(ext_cfg.immich_instance_id) if ext_cfg.immich_instance_id else None
                         item_lg = linked_inst.load_guard if linked_inst else ext_cfg.load_guard
                         item_label = linked_inst.name if linked_inst else ext_cfg.name
+                        worker.instance_id = linked_inst.id if linked_inst else ext_cfg.id
+                        worker.instance_name = item_label
+                        worker.load_threshold = item_lg.max_load_threshold
                         item_q_fn = (
                             (lambda i=linked_inst, e=ext_cfg: _immich_queue_count(inst=i, ext_cfg=e))
                             if item_lg.check_immich_jobs

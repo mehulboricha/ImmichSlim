@@ -45,7 +45,7 @@ from backend.external_source import (
     pick_macos_folder,
 )
 from backend.immich_client import ImmichClient
-from backend.load_guard import LoadGuard
+from backend.load_guard import LoadGuard, get_local_host_load
 from backend.media_engine import (
     convert_photo,
     convert_video,
@@ -468,6 +468,7 @@ async def load_status() -> dict[str, Any]:
     _primary_inst, primary_lg = cfg.get_primary_load_guard()
     return {
         "reading": rt.load_guard.latest.to_dict(),
+        "mac_load": get_local_host_load(),
         "threshold": primary_lg.max_load_threshold,
         "instances": list(rt.load_guard.instance_readings.values()),
         "samples": rt.db.get_recent_load_samples(120),
@@ -897,6 +898,8 @@ def job_status() -> dict[str, Any]:
     data = rt.pipeline.state.to_dict()
     data["temp"] = rt.temp_mgr.get_stats()
     data["load"] = rt.load_guard.latest.to_dict()
+    data["mac_load"] = get_local_host_load()
+    data["instance_loads"] = list(rt.load_guard.instance_readings.values())
     return data
 
 
@@ -1148,6 +1151,7 @@ async def websocket_events(ws: WebSocket) -> None:
         init_state = rt.pipeline.state.to_dict()
         init_state["temp"] = rt.temp_mgr.get_stats()
         init_state["load"] = rt.load_guard.latest.to_dict()
+        init_state["mac_load"] = get_local_host_load()
         init_state["instance_loads"] = list(rt.load_guard.instance_readings.values())
         await ws.send_text(json.dumps({"type": "state", "data": init_state}))
         await ws.send_text(json.dumps({"type": "scan_state", "data": rt.scan_mgr.get_all_states()}))

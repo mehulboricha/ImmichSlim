@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import platform
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,6 +14,33 @@ from typing import Any
 import httpx
 
 from backend.config import LoadGuardConfig
+
+
+def get_local_host_load() -> dict[str, Any]:
+    """Return local Mac/host 1m/5m/15m load average and CPU core count."""
+    label = "Mac Load" if platform.system() == "Darwin" else "Host Load"
+    cores = os.cpu_count() or 1
+    try:
+        l1, l5, l15 = os.getloadavg()
+        ratio = l1 / max(1, cores)
+        status = "red" if ratio >= 1.5 else ("amber" if ratio >= 0.85 else "green")
+        return {
+            "label": label,
+            "load_1m": round(l1, 2),
+            "load_5m": round(l5, 2),
+            "load_15m": round(l15, 2),
+            "cpu_count": cores,
+            "status": status,
+        }
+    except Exception:
+        return {
+            "label": label,
+            "load_1m": None,
+            "load_5m": None,
+            "load_15m": None,
+            "cpu_count": cores,
+            "status": "unknown",
+        }
 
 
 @dataclass

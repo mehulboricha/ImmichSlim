@@ -127,8 +127,8 @@ export const ExternalTrashTab: React.FC<ExternalTrashTabProps> = ({ sources, ins
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="min-w-[240px]">
           <h1 className="text-xl font-bold text-white flex items-center gap-2">
             <Trash2 className="w-5 h-5 text-amber-400" /> External Library Trash (_ImmichSlim_Trash)
           </h1>
@@ -137,11 +137,11 @@ export const ExternalTrashTab: React.FC<ExternalTrashTabProps> = ({ sources, ins
           </p>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-2 shrink-0">
           <select
             value={selectedSourceId}
             onChange={(e) => setSelectedSourceId(e.target.value)}
-            className="input-field w-auto py-1.5 text-xs"
+            className="input-field w-auto max-w-[260px] py-2 text-xs"
           >
             <option value="all">All Enabled Sources ({sources.filter((s) => s.enabled).length})</option>
             {sources.map((s) => {
@@ -155,7 +155,7 @@ export const ExternalTrashTab: React.FC<ExternalTrashTabProps> = ({ sources, ins
             })}
           </select>
 
-          <button onClick={loadTrash} disabled={loading || sources.length === 0} className="btn-primary">
+          <button onClick={loadTrash} disabled={loading || sources.length === 0} className="btn-primary text-xs">
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             {loading ? 'Refreshing...' : 'Refresh Trash'}
           </button>
@@ -165,13 +165,13 @@ export const ExternalTrashTab: React.FC<ExternalTrashTabProps> = ({ sources, ins
       {/* Filter & Actions */}
       <div className="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="relative w-full sm:w-72">
-          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             placeholder="Filter by file path or source..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="input-field pl-8 text-xs"
+            className="input-field pl-9 text-xs"
           />
         </div>
 

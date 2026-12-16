@@ -33,6 +33,14 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
   const pctTotal =
     pipeline.total > 0 ? Math.min(100, Math.round((pipeline.processed / pipeline.total) * 100)) : 0;
 
+  // Show load only for instances actively being processed right now
+  const activeWorkers = pipeline.workers.filter((w) => w.status !== 'done' && w.instance_id);
+  const poolWorkers = activeWorkers.length > 0 ? activeWorkers : pipeline.workers.filter((w) => w.instance_id);
+  const activeInstIds = Array.from(new Set(poolWorkers.map((w) => w.instance_id!)));
+  const activeInstanceLoads = (pipeline.instance_loads || []).filter(
+    (l) => l.enabled && activeInstIds.includes(l.instance_id)
+  );
+
   // Build SVG sparkline points for live server load
   const maxY = Math.max(loadThreshold + 2, ...loadSamples.map((s) => s.load_1m || 0), 10);
   const sparkPoints = loadSamples
@@ -79,7 +87,7 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
       {/* Batch Summary Bar */}
       <div className="glass-card p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <span
               className={`px-2.5 py-1 rounded-full font-semibold ${
                 pipeline.paused_by_load
@@ -102,6 +110,23 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
             <span className="text-slate-300">
               Job: <strong>{pipeline.job_id || '—'}</strong> · Mode: <strong>{pipeline.mode || '—'}</strong>
             </span>
+            {pipeline.running &&
+              activeInstanceLoads.map((il) => (
+                <span
+                  key={il.instance_id}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium ${
+                    il.reading.status === 'red' || il.reading.paused
+                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+                      : il.reading.status === 'amber'
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                  }`}
+                >
+                  {il.instance_name} Load:{' '}
+                  <strong>{il.reading.load_1m !== null ? il.reading.load_1m.toFixed(2) : '—'}</strong> /{' '}
+                  {il.threshold.toFixed(1)}
+                </span>
+              ))}
           </div>
           <div className="text-slate-300 space-x-3">
             <span>
@@ -176,9 +201,12 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {pipeline.workers.map((w) => (
                 <div key={w.worker_id} className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-indigo-300">{w.worker_id}</span>
-                    <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-indigo-300 truncate">
+                      {w.worker_id}
+                      {w.instance_name ? ` · ${w.instance_name}` : ''}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] shrink-0">
                       {w.stage}
                     </span>
                   </div>

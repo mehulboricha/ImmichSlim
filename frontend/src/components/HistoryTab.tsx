@@ -146,13 +146,13 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
       {/* Filters */}
       <div className="glass-card p-3 flex flex-wrap items-center gap-3 text-xs">
         <div className="relative flex-1 min-w-[200px]">
-          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             placeholder="Search path, user/share, error..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="input-field pl-8"
+            className="input-field pl-9"
           />
         </div>
         <select value={modeFilter} onChange={(e) => setModeFilter(e.target.value)} className="input-field w-auto">

@@ -191,6 +191,15 @@ export interface InstanceLoadReading {
   threshold: number;
   enabled: boolean;
 }
+
+export interface MacLoadReading {
+  label: string;
+  load_1m: number | null;
+  load_5m: number | null;
+  load_15m: number | null;
+  cpu_count: number;
+  status: 'green' | 'amber' | 'red' | 'unknown';
+}
 export interface TempStats {
   temp_dir: string;
   bytes_used: number;
@@ -207,6 +216,9 @@ export interface WorkerState {
   progress_pct: number;
   fps: number;
   status: string;
+  instance_id?: string;
+  instance_name?: string;
+  load_threshold?: number;
 }
 
 export interface PipelineState {
@@ -226,6 +238,7 @@ export interface PipelineState {
   workers: WorkerState[];
   temp?: TempStats;
   load?: LoadReading;
+  mac_load?: MacLoadReading;
   instance_loads?: InstanceLoadReading[];
   report?: Record<string, any>;
 }
@@ -302,6 +315,8 @@ export interface ScanState {
   total_targets: number;
   completed_targets: number;
   current_target: string;
+  current_instance_id?: string;
+  current_instance_name?: string;
   message: string;
   candidates: CandidateItem[];
   count: number;
