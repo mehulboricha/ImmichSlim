@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT_DIR"
+
+PORT="${IMMICHSLIM_PORT:-8765}"
+HOST="${IMMICHSLIM_HOST:-127.0.0.1}"
+
+if ./scripts/status.sh >/dev/null 2>&1; then
+  echo "ImmichSlim is already running on http://localhost:${PORT}"
+  exit 0
+fi
 
 if [[ ! -d ".venv" || ! -d "frontend/dist" ]]; then
   echo "First-run setup required — running ./scripts/setup.sh..."
   ./scripts/setup.sh
 fi
-
-PORT="${IMMICHSLIM_PORT:-8765}"
-HOST="${IMMICHSLIM_HOST:-127.0.0.1}"
 
 echo "Starting ImmichSlim on http://localhost:${PORT} ..."
 

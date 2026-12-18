@@ -1,26 +1,48 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT_DIR"
 
 PORT="${IMMICHSLIM_PORT:-8765}"
 TEMP_DIR="$ROOT_DIR/.temp"
 
+belongs_to_app() {
+  local pid="$1"
+  local cmd cwd
+
+  # 1. Process launched from this app's virtualenv
+  cmd="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+  if [[ "$cmd" == *"$ROOT_DIR/.venv/"* ]]; then
+    return 0
+  fi
+
+  # 2. Fallback: process working directory is this app's root (or a subfolder)
+  if command -v lsof >/dev/null 2>&1; then
+    cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true)"
+    if [[ "$cwd" == "$ROOT_DIR" || "$cwd" == "$ROOT_DIR/"* ]]; then
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
 collect_pids() {
   local raw=""
   if command -v lsof >/dev/null 2>&1; then
-    raw="$raw $(lsof -ti :"$PORT" 2>/dev/null || true)"
+    # Only check LISTEN sockets (avoids matching browser tabs connected to the port)
+    raw="$raw $(lsof -nP -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
   fi
   if command -v pgrep >/dev/null 2>&1; then
-    raw="$raw $(pgrep -f "uvicorn backend\.main:app" 2>/dev/null || true)"
+    raw="$raw $(pgrep -f "[u]vicorn backend\.main:app" 2>/dev/null || true)"
   fi
 
   local uniq=""
   local p
   for p in $raw; do
     if [[ "$p" =~ ^[0-9]+$ ]] && [[ "$p" != "$$" ]] && [[ "$p" != "${PPID:-0}" ]]; then
-      if [[ " $uniq " != *" $p "* ]]; then
+      if [[ " $uniq " != *" $p "* ]] && belongs_to_app "$p"; then
         uniq="$uniq $p"
       fi
     fi
@@ -51,6 +73,7 @@ else
   done
 
   # Wait briefly for graceful FastAPI lifespan shutdown, then force kill survivors
+  ALIVE=""
   for _ in $(seq 1 10); do
     ALIVE=""
     for p in $PIDS; do
@@ -65,7 +88,15 @@ else
     sleep 0.2
   done
 
-  REMAINING="$(collect_pids)"
+  # Combine surviving tracked PIDs (e.g., orphaned workers) with any remaining app PIDs
+  REMAINING=""
+  for p in $ALIVE $(collect_pids); do
+    if [[ " $REMAINING " != *" $p "* ]]; then
+      REMAINING="$REMAINING $p"
+    fi
+  done
+  REMAINING="$(echo "$REMAINING" | xargs)"
+
   if [[ -n "$REMAINING" ]]; then
     echo "Force-killing remaining process(es) with SIGKILL: $REMAINING"
     for p in $REMAINING; do
