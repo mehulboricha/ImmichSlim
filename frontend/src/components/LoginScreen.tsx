@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, Lock, Sparkles } from 'lucide-react';
+import { Eye, EyeOff, Lock } from 'lucide-react';
 import { api } from '../api/client';
 
 interface LoginScreenProps {
@@ -31,9 +31,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
     <div className="min-h-screen bg-obsidian flex items-center justify-center p-4">
       <div className="glass-card w-full max-w-md p-7 space-y-6 border-indigo-500/30">
         <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center shadow-lg shadow-indigo-500/25">
-            <Sparkles className="w-6 h-6 text-white" />
-          </div>
+          <img
+            src="/logo.png"
+            alt="ImmichSlim"
+            className="w-11 h-11 rounded-2xl object-contain shrink-0 drop-shadow"
+          />
           <div>
             <h1 className="text-lg font-bold text-white">ImmichSlim</h1>
             <p className="text-xs text-slate-400">Sign in to manage your media pipeline</p>
