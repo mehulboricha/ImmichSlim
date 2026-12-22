@@ -69,7 +69,7 @@ def test_legacy_immich_users_migration_to_instances() -> None:
     legacy = {
         "load_guard": {"enabled": True, "http_url": "http://10.0.0.2:9095/load", "max_load_threshold": 6.5},
         "immich_users": [
-            {"id": "u1", "name": "Mehul", "server_url": "http://10.0.0.2:2283/", "api_key": "adm", "is_admin": True},
+            {"id": "u1", "name": "Alice", "server_url": "http://10.0.0.2:2283/", "api_key": "adm", "is_admin": True},
             {"id": "u2", "name": "Guest", "server_url": "http://10.0.0.2:2283", "api_key": "std", "is_admin": False},
         ],
     }

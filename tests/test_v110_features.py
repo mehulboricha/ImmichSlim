@@ -370,15 +370,15 @@ def test_smb_share_enum_ndr_parser_and_volume_browser(tmp_path: Path) -> None:
 
     smb_backend = SmbBackend(
         ExternalSourceConfig(
-            name="PiNAS",
+            name="TestNAS",
             source_type="smb",
-            smb_host="smb://192.168.1.51",
-            smb_share="Seagate",
-            smb_base_path="Backups/OneDrive/Pictures",
+            smb_host="smb://192.0.2.50",
+            smb_share="Photos",
+            smb_base_path="Trips/Summer",
         )
     )
-    assert smb_backend._unc() == "\\\\192.168.1.51\\Seagate\\Backups\\OneDrive\\Pictures"
-    assert smb_backend._unc("2024/IMG_1.heic") == "\\\\192.168.1.51\\Seagate\\Backups\\OneDrive\\Pictures\\2024\\IMG_1.heic"
+    assert smb_backend._unc() == "\\\\192.0.2.50\\Photos\\Trips\\Summer"
+    assert smb_backend._unc("2024/IMG_1.heic") == "\\\\192.0.2.50\\Photos\\Trips\\Summer\\2024\\IMG_1.heic"
 
     sub_a = tmp_path / "Photos"
     sub_a.mkdir()

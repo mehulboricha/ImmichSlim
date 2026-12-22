@@ -1,8 +1,8 @@
-# ImmichSlim — Complete Project Rebuild Prompt (`REBUILD_PROMPT.md`)
+# ImmichSlim — Complete Project Rebuild Prompt (`AGENTS.md`)
 
 > **Purpose:** This document is a complete, self-contained engineering specification and rebuild prompt for **ImmichSlim**. If the repository is ever lost, feed this prompt to an AI coding agent to regenerate the entire project, architecture, UI/UX, safety guardrails, scripts, documentation, and test suite from scratch.
 >
-> *Maintained automatically as the project evolves. Current version: `1.1.0` (2026-12-16).*
+> *Maintained automatically as the project evolves. Current version: `1.1.0` (2026-12-23).*
 
 ---
 
@@ -46,6 +46,7 @@ ImmichSlim/
 │   └── main.py                       # FastAPI + Uvicorn app, lifespan .temp sweep/wipe, REST API, WS /ws/events, SPA serving
 ├── frontend/
 │   ├── index.html, package.json, tsconfig.json, vite.config.ts, tailwind.config.js, postcss.config.js
+│   ├── public/                       # logo.png, favicon.ico, favicon-{16,32}.png, apple-touch-icon.png, icon-{192,512}.png, site.webmanifest
 │   └── src/
 │       ├── main.tsx, App.tsx, index.css
 │       ├── types/index.ts
@@ -69,9 +70,11 @@ ImmichSlim/
 │           └── LoginScreen.tsx       # Built-in authentication screen (default ImmichSlim / ImmichSlim)
 ├── scripts/
 │   ├── setup.sh                      # Installs Homebrew deps (ffmpeg, exiftool, libavif, node, python), creates .venv (uv or venv), builds frontend
-│   ├── start.sh                      # Auto-runs setup if needed, launches uvicorn on 127.0.0.1:8765, opens browser
+│   ├── start.sh                      # Checks status.sh, auto-runs setup if needed, launches uvicorn on 127.0.0.1:8765, opens browser
+│   ├── status.sh                     # Checks whether this repo's uvicorn process is running (exit 0/1)
 │   └── stop_force.sh                 # Gracefully stops then SIGKILLs any running ImmichSlim uvicorn/worker processes and cleans ./.temp
 ├── start.sh                          # Root convenience wrapper invoking scripts/start.sh
+├── status.sh                         # Root convenience wrapper invoking scripts/status.sh
 ├── stop_force.sh                     # Root convenience wrapper invoking scripts/stop_force.sh
 ├── docs/
 │   ├── ARCHITECTURE.md
@@ -87,9 +90,10 @@ ImmichSlim/
 │   ├── test_api_and_config.py
 │   ├── test_v110_features.py
 │   ├── test_data_safety_guardrails.py
+│   ├── test_duplicates.py
 │   └── test_auth.py
 ├── .gitignore, LICENSE (MIT), README.md, CONTRIBUTING.md, CHANGELOG.md, config.example.yaml, pyproject.toml, requirements.txt
-└── REBUILD_PROMPT.md
+└── AGENTS.md
 ```
 
 ---
@@ -150,7 +154,7 @@ ImmichSlim/
 
 ### Mode 1: Internal Library (`backend/immich_client.py`)
 - Multi-instance & multi-user architecture (`ImmichInstanceConfig` -> nested `ImmichUserConfig` with `id`, `name`, `user_type`: `admin` | `standard`, `api_key`, `enabled`), inheriting the instance's `server_url`, per-instance `active_profile_id` / `profile_override`, per-instance `LoadGuardConfig`, and linked `ExternalSourceConfig` shares (`immich_instance_id`). Legacy flat `immich_users` + global `load_guard` configs auto-migrate on load into `immich_instances`.
-- Queries `POST /api/search/metadata` with `isExternal: false` and enforces `is_internal_asset()` client-side (`isExternal`, `isTrashed`, `isOffline` excluded); scans execute asynchronously on the server via `ScanManager` (`/api/internal/scan/start`, `/api/scan/status`, `/api/scan/cancel/internal`) and continue in the background across page navigation and reloads.
+- Queries `POST /api/search/metadata` with `isExternal: false` and enforces `is_internal_asset()` client-side (`isExternal`, non-empty `libraryId`, `isTrashed`, `isOffline` excluded — critical because newer Immich versions return `isExternal: null` and identify external library assets via `libraryId`); scans execute asynchronously on the server via `ScanManager` (`/api/internal/scan/start`, `/api/scan/status`, `/api/scan/cancel/internal`) and continue in the background across page navigation and reloads.
 - Strictly enforces each instance's `live_photo.policy` (`keep` protects Live Photos from both `.mov` stripping and still conversion; `strip` enables Live Photo `.mov` unlink+trash per `age_mode`).
 - Dedicated **Internal Trash** view (`/internal/trash`) lists trashed internal assets (`POST /api/search/metadata` with `isTrashed: true`), supports per-user restore (`POST /api/internal/restore-trash`), permanent delete (`DELETE /api/assets` with `force: true`), and empty trash (`POST /api/trash/empty`).
 - Independent Live Photo age evaluation via `resolve_live_photo_age_days(global_age_days, live_opts)` supporting `same_as_global`, `immediate` (0 days), and `custom_days`.
@@ -196,7 +200,7 @@ ImmichSlim/
 
 ### Multi-Source Duplicate Finder (`/duplicates`, `backend/duplicates.py`)
 - Compare any combination of enabled Immich Users (across instances) and External SMB / Mounted Volume sources (as well as within the same user/share) for `N >= 2` duplicates per group (2x, 3x, 4x, etc.).
-- Three matching modes: **Fast Metadata Match (Default, Zero Downloads)** (toggles for Same Filename + Same Size, Same Base Name + `_h265`/`_av1`/`_h264`/`_hevc` Suffix, and Same Base Name + Different Extension while ignoring iOS Live Photo `.HEIC`+`.MOV` pairs, plus >24h date-mismatch warnings and on-demand per-group `POST /api/duplicates/verify-group` SHA-1 verification), **Exact SHA-1 Hash** (Immich `checksum` + size-bucketed SMB/Volume `compute_sha1` cached in SQLite `external_hash_cache`), and **Smart Visual / Re-encode Match** (Pillow 64-bit `dHash` on images/thumbnails + video stem/duration matching via Union-Find).
+- Three matching modes: **Fast Metadata Match (Default, Zero Downloads)** (toggles for Same Filename + Same Size, Same Base Name + `_h265`/`_av1`/`_h264`/`_hevc` Suffix, and Same Base Name + Different Extension while ignoring iOS Live Photo `.HEIC`+`.MOV` pairs, plus >24h date-mismatch warnings and on-demand per-group `POST /api/duplicates/verify-group` SHA-1 verification), **Exact SHA-1 Hash (Slow)** (Immich `checksum` + size-bucketed SMB/Volume `compute_sha1` cached in SQLite `external_hash_cache`), and **Smart Visual / Re-encode (Slower)** (Pillow 64-bit `dHash` on images/thumbnails + video stem/duration matching via Union-Find). Also includes an **Include Immich External Library** toggle (unchecked by default so read-only Immich external library files are excluded).
 - Scope filters (`All`, `Same-Source`, `Cross-Source`), one-click Smart Keep presets (`Keep Highest Quality`, `Keep Smallest`, `Same-Source Extras Only`, `Keep in Preferred Source`), last-surviving-copy safety guardrail (`allow_delete_all=False` by default), optional Album/Favorite rescue onto same-user surviving assets, and zero-data-loss deletion into **Immich Trash** / **`_ImmichSlim_Trash`** (`/api/duplicates/scan/start`, `/api/duplicates/trash`, `/api/external/thumbnail`).
 
 ---
@@ -208,4 +212,4 @@ Before finalizing any change or rebuild:
 2. Run `.venv/bin/pytest -v` — all tests pass.
 3. Run `cd frontend && npm run build` — TypeScript + Vite build succeeds cleanly.
 4. Ensure zero personal IPs, API keys, passwords, or `./data/` / `./.temp/` files are tracked by git.
-5. Update `REBUILD_PROMPT.md` and `CHANGELOG.md` to reflect all implemented work.
+5. Update `AGENTS.md` and `CHANGELOG.md` to reflect all implemented work.

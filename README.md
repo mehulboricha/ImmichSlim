@@ -27,8 +27,12 @@ Designed for self-hosted [Immich](https://immich.app) instances running on low-p
   - Polls your Immich host's 1-minute load average via HTTP (`/load`) or SSH (`/proc/loadavg`) and automatically pauses workers above your threshold (default `8.00`), resuming only when load drops strictly below threshold.
 - **Self-Contained `./.temp` Scratch Storage**
   - Never touches `/tmp`. Sweeps `./.temp` on startup, deletes each asset's temp folder immediately after completion/skip/error, and wipes `./.temp` on shutdown.
+- **Multi-Source Duplicate Finder**
+  - Compare any combination of enabled Immich Users (across instances) and External SMB / Mounted shares (plus same-user/same-share copies) for `N >= 2` duplicates per group.
+  - **Fast Metadata Match (Zero Downloads, Default):** Instant matching by Same Filename + Same Size, Same Base Name + `_h265`/`_av1`/`_h264` Suffix, or Different Extensions (ignoring iOS Live Photo `.MOV` pairs), with optional on-demand per-group SHA-1 verification, `Exact SHA-1 Hash (Slow)`, and `Smart Visual / Re-encode (Slower)` modes.
+  - **Safe Trash & Rescue:** Moves marked duplicates to Immich Trash / `_ImmichSlim_Trash` with a last-copy guardrail and optional Album/Favorite rescue.
 - **Flagship Dark-Mode Web GUI + CLI (`--dry-run`)**
-  - Dashboard, Internal & External scanners, Live Processing Studio (WebSockets), Metadata Diff Inspector, Settings with live filename preview & `launchd`/cron schedule generator, History & Reports (CSV/JSON + Trash Restore).
+  - Dashboard, Internal & External scanners (with search, sort, pagination, and SQLite `.mov` probe cache), Trash managers, Duplicate Finder, Live Processing Studio (WebSockets), Metadata & Visual Quality Inspector (SSIM/PSNR split slider), Settings with per-instance profiles, `launchd`/cron schedule generator, History & Reports (CSV/JSON + Trash Restore).
 
 ---
 
@@ -59,7 +63,7 @@ cd ImmichSlim
 
 `./start.sh` automatically runs `scripts/setup.sh` on first launch (checks Homebrew `ffmpeg`, `exiftool`, `node`; creates `.venv`; builds the React frontend; initializes `./data/config.yaml` from `config.example.yaml`), starts Uvicorn on `127.0.0.1:8765`, and opens `http://localhost:8765`.
 
-- **Stop / Force-Kill:** Press `Ctrl + C` in foreground terminal, or run `./stop_force.sh` to stop (and `SIGKILL` if needed) any running ImmichSlim server/workers and clean `./.temp`.
+- **Check Status / Stop:** Run `./status.sh` to check if ImmichSlim is running, press `Ctrl + C` in the foreground terminal, or run `./stop_force.sh` to stop (and `SIGKILL` if needed) any running ImmichSlim server/workers and clean `./.temp`.
 
 - **Default Web GUI Login:** Username `ImmichSlim` / Password `ImmichSlim` (stored as a salted PBKDF2-HMAC-SHA256 hash in `./data/config.yaml`). Change it anytime in **Settings -> Account & Security**.
 
@@ -96,13 +100,34 @@ cd ImmichSlim
 
 ## Screenshots
 
-Screenshots can be placed in [`docs/screenshots/`](docs/screenshots/).
+| Unified Dashboard | Live Processing Studio |
+| :---: | :---: |
+| ![Dashboard](docs/screenshots/02_dashboard.png) | ![Processing Studio](docs/screenshots/06_processing_studio.png) |
+
+| Internal Library (Multi-User) | External Library (SMB / Volume) |
+| :---: | :---: |
+| ![Internal Library](docs/screenshots/03_internal_library.png) | ![External Library](docs/screenshots/04_external_library.png) |
+
+| Multi-Source Duplicate Finder | Metadata & Visual Quality Inspector |
+| :---: | :---: |
+| ![Duplicate Finder](docs/screenshots/05_duplicate_finder.png) | ![Metadata Inspector](docs/screenshots/07_metadata_inspector.png) |
+
+| Settings (Instances, Profiles & Load Guard) | History & Reports |
+| :---: | :---: |
+| ![Settings](docs/screenshots/08_settings.png) | ![History](docs/screenshots/09_history.png) |
+
+<details>
+<summary>Login Screen</summary>
+
+![Login Screen](docs/screenshots/01_login.png)
+
+</details>
 
 ## Safety Warnings
 
-- **Always run `--dry-run` or `Select 5 to Test` first** on a small sample before running unattended batches.
+- **Always run `--dry-run` or `Top 5` first** on a small sample before running unattended batches.
 - **Never commit `./data/config.yaml` or `./data/immichslim.db`** — both are git-ignored so personal IPs, Immich API keys, and SMB credentials never leave your machine.
-- **Space-Savings Guardrail:** By default, if a converted file does not save at least `10%`, ImmichSlim discards the converted copy and leaves the original untouched.
+- **Space-Savings Guardrail:** By default (`min_savings_percent: 0.0`), ImmichSlim keeps any converted file strictly smaller than the original and skips files that come out equal or larger. You can raise this minimum % threshold anytime in **Settings -> Performance & Storage**.
 
 ## FAQ
 

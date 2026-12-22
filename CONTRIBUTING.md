@@ -25,4 +25,4 @@ cd frontend && npm run dev
 
 - Never commit `./data/`, `./.temp/`, `config.yaml`, `*.db`, personal IP addresses, API keys, SMB passwords, or SSH keys.
 - All new features must preserve safe defaults (`dry_run: true` for initial config, `force: false` for Immich Trash, `_ImmichSlim_Trash` for external originals, and `./.temp` isolated scratch lifecycle).
-- Update `REBUILD_PROMPT.md` and `CHANGELOG.md` when adding or changing major components.
+- Update `AGENTS.md` and `CHANGELOG.md` when adding or changing major components.
