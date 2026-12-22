@@ -356,6 +356,7 @@ export interface DuplicateItem {
   is_hdr: boolean;
   is_live_photo: boolean;
   is_optimized: boolean;
+  is_external_indexed?: boolean;
   thumbnail_url: string;
 }
 

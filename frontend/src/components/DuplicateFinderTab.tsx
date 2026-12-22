@@ -406,7 +406,7 @@ export const DuplicateFinderTab: React.FC<DuplicateFinderTabProps> = ({
                     matchMode === 'exact' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  Exact SHA-1 Hash (Slow on 400GB+)
+                  Exact SHA-1 Hash (Slow)
                 </button>
                 <button
                   onClick={() => setMatchMode('smart')}
@@ -414,21 +414,21 @@ export const DuplicateFinderTab: React.FC<DuplicateFinderTabProps> = ({
                     matchMode === 'smart' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <Sparkles className="w-3 h-3" /> Smart Visual / Re-encode
+                  <Sparkles className="w-3 h-3" /> Smart Visual / Re-encode (Slower)
                 </button>
               </div>
             </div>
 
             <label
               className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer select-none"
-              title="Keep unchecked when also scanning the raw SMB/Volume external source so Immich external assets are not double-counted."
+              title="Unchecked by default so read-only Immich External Library files (e.g., mapped from your Samba share) are excluded."
             >
               <input
                 type="checkbox"
                 checked={includeImmichExternal}
                 onChange={(e) => setIncludeImmichExternal(e.target.checked)}
               />
-              Include Immich-indexed External Libraries on Users
+              Include Immich External Library
             </label>
           </div>
 
@@ -958,6 +958,14 @@ export const DuplicateFinderTab: React.FC<DuplicateFinderTabProps> = ({
                             {item.is_optimized && (
                               <span className="px-1.5 py-0.5 rounded bg-indigo-500/90 text-white text-[10px] font-bold">
                                 OPT
+                              </span>
+                            )}
+                            {item.is_external_indexed && (
+                              <span
+                                title="Immich External Library asset (read-only if mounted without write access)"
+                                className="px-1.5 py-0.5 rounded bg-amber-500/90 text-slate-950 text-[10px] font-bold"
+                              >
+                                EXT LIB
                               </span>
                             )}
                           </div>

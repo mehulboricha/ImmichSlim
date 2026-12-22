@@ -300,3 +300,62 @@ async def test_fast_metadata_mode_zero_hashing_and_per_group_verify(tmp_path: Pa
     assert ver["all_match"] is True
     assert "100% SHA-1 Byte Match" in ver["detail"]
     db.close()
+
+
+async def test_library_id_external_assets_excluded_by_default(tmp_path: Path) -> None:
+    from backend.immich_client import is_internal_asset
+
+    assert is_internal_asset({"id": "1", "isExternal": None, "libraryId": None}) is True
+    assert is_internal_asset({"id": "2", "isExternal": None, "libraryId": "22590f3a-ext-lib"}) is False
+
+    ext_dir = tmp_path / "samba"
+    ext_dir.mkdir()
+    f = ext_dir / "SHARED_PHOTO.heic"
+    f.write_bytes(b"shared-heic-bytes")
+    ts = datetime(2025, 1, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(f, (ts, ts))
+
+    u1 = ImmichUserConfig(id="u1", name="Admin", user_type="admin", api_key="k1")
+    inst = ImmichInstanceConfig(id="inst1", name="Pi", server_url="http://immich.local:2283", users=[u1])
+    ext = ExternalSourceConfig(id="ext1", name="Samba", source_type="volume", volume_path=str(ext_dir))
+    cfg = RootConfig(immich_instances=[inst], external_sources=[ext])
+    db = Database(tmp_path / "libid.db")
+
+    immich_ext_asset = {
+        "id": "immich-ext-1",
+        "type": "IMAGE",
+        "originalFileName": "SHARED_PHOTO.heic",
+        "originalPath": "/usr/src/app/external/SHARED_PHOTO.heic",
+        "isExternal": None,
+        "libraryId": "22590f3a-e820-4ed2-bb3f-abfc43cc1415",
+        "exifInfo": {"fileSizeInByte": len(b"shared-heic-bytes")},
+    }
+
+    with patch(
+        "backend.duplicates.ImmichClient.search_all_assets_for_dedup",
+        new=AsyncMock(
+            side_effect=lambda include_external=False, **_kw: [immich_ext_asset] if include_external else []
+        ),
+    ):
+        res_default = await scan_duplicates(
+            cfg,
+            db,
+            tmp_path / ".temp",
+            source_keys=["user:u1", "ext:ext1"],
+            match_mode="metadata",
+            include_immich_external=False,
+        )
+        assert res_default["group_count"] == 0
+
+        res_inc = await scan_duplicates(
+            cfg,
+            db,
+            tmp_path / ".temp",
+            source_keys=["user:u1", "ext:ext1"],
+            match_mode="metadata",
+            include_immich_external=True,
+        )
+        assert res_inc["group_count"] == 1
+        imm_item = next(i for i in res_inc["groups"][0]["items"] if i["source_kind"] == "internal")
+        assert imm_item["is_external_indexed"] is True
+    db.close()

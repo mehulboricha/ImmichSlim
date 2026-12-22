@@ -42,8 +42,10 @@ def _asset_age_days(asset: dict[str, Any], now: datetime | None = None) -> float
 
 
 def is_internal_asset(asset: dict[str, Any]) -> bool:
-    """Strict internal-only filter: exclude any asset flagged external or trashed."""
+    """Strict internal-only filter: exclude external library assets (isExternal or libraryId), trashed, or offline."""
     if asset.get("isExternal") is True:
+        return False
+    if asset.get("libraryId"):
         return False
     if asset.get("isTrashed") is True:
         return False

@@ -327,7 +327,7 @@ async def scan_duplicates(
                             a.get("deviceId") == "ImmichSlim"
                             or any(s in Path(filename).stem.lower() for s in ("_h265", "_av1", "_hevc"))
                         ),
-                        "is_external_indexed": bool(a.get("isExternal")),
+                        "is_external_indexed": bool(a.get("isExternal") or a.get("libraryId")),
                         "thumbnail_url": f"/api/internal/thumbnail/{u.id}/{aid}",
                     }
                 )
