@@ -115,10 +115,18 @@ export const api = {
   }) => request<any>('/api/external/scan/start', { method: 'POST', body: JSON.stringify(payload) }),
   startDuplicateScan: (payload: {
     source_keys: string[];
-    match_mode: 'exact' | 'smart';
+    match_mode: 'metadata' | 'exact' | 'smart';
+    match_same_name_size?: boolean;
+    match_optimized_suffix?: boolean;
+    match_diff_extension?: boolean;
     scope: 'all' | 'same_source' | 'cross_source';
     include_immich_external: boolean;
   }) => request<any>('/api/duplicates/scan/start', { method: 'POST', body: JSON.stringify(payload) }),
+  verifyDuplicateGroup: (group: any) =>
+    request<{ ok: boolean; all_match: boolean; hashes: Record<string, string>; detail: string }>(
+      '/api/duplicates/verify-group',
+      { method: 'POST', body: JSON.stringify({ group_id: group.group_id, group }) }
+    ),
   trashDuplicates: (payload: {
     selections: any[];
     groups?: any[];

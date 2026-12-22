@@ -196,7 +196,7 @@ ImmichSlim/
 
 ### Multi-Source Duplicate Finder (`/duplicates`, `backend/duplicates.py`)
 - Compare any combination of enabled Immich Users (across instances) and External SMB / Mounted Volume sources (as well as within the same user/share) for `N >= 2` duplicates per group (2x, 3x, 4x, etc.).
-- Two matching modes: **Exact Match** (uses Immich SHA-1 `checksum` + size-bucketed SMB/Volume `compute_sha1` cached in SQLite `external_hash_cache`) and **Smart Visual / Re-encode Match** (Pillow 64-bit `dHash` on images/thumbnails + video stem/duration matching via Union-Find).
+- Three matching modes: **Fast Metadata Match (Default, Zero Downloads)** (toggles for Same Filename + Same Size, Same Base Name + `_h265`/`_av1`/`_h264`/`_hevc` Suffix, and Same Base Name + Different Extension while ignoring iOS Live Photo `.HEIC`+`.MOV` pairs, plus >24h date-mismatch warnings and on-demand per-group `POST /api/duplicates/verify-group` SHA-1 verification), **Exact SHA-1 Hash** (Immich `checksum` + size-bucketed SMB/Volume `compute_sha1` cached in SQLite `external_hash_cache`), and **Smart Visual / Re-encode Match** (Pillow 64-bit `dHash` on images/thumbnails + video stem/duration matching via Union-Find).
 - Scope filters (`All`, `Same-Source`, `Cross-Source`), one-click Smart Keep presets (`Keep Highest Quality`, `Keep Smallest`, `Same-Source Extras Only`, `Keep in Preferred Source`), last-surviving-copy safety guardrail (`allow_delete_all=False` by default), optional Album/Favorite rescue onto same-user surviving assets, and zero-data-loss deletion into **Immich Trash** / **`_ImmichSlim_Trash`** (`/api/duplicates/scan/start`, `/api/duplicates/trash`, `/api/external/thumbnail`).
 
 ---

@@ -285,9 +285,17 @@ class NotificationTestRequest(BaseModel):
 
 class DuplicateScanStartRequest(BaseModel):
     source_keys: list[str] = Field(default_factory=list)
-    match_mode: str = "exact"  # exact | smart
+    match_mode: str = "metadata"  # metadata | exact | smart
+    match_same_name_size: bool = True
+    match_optimized_suffix: bool = True
+    match_diff_extension: bool = False
     scope: str = "all"  # all | same_source | cross_source
     include_immich_external: bool = False
+
+
+class DuplicateVerifyGroupRequest(BaseModel):
+    group_id: str = ""
+    group: dict[str, Any] | None = None
 
 
 class DuplicateTrashRequest(BaseModel):
@@ -1036,15 +1044,35 @@ async def external_thumbnail(source_id: str, rel_path: str) -> Response:
 @app.post("/api/duplicates/scan/start")
 async def start_duplicate_scan(req: DuplicateScanStartRequest) -> dict[str, Any]:
     rt = get_runtime()
+    mode = req.match_mode if req.match_mode in ("metadata", "exact", "smart") else "metadata"
     started, state = await rt.scan_mgr.start_duplicates(
         rt.cfg_mgr.get(),
         rt.temp_mgr.temp_dir,
         source_keys=req.source_keys,
-        match_mode=req.match_mode if req.match_mode in ("exact", "smart") else "exact",
+        match_mode=mode,
+        match_same_name_size=req.match_same_name_size,
+        match_optimized_suffix=req.match_optimized_suffix,
+        match_diff_extension=req.match_diff_extension,
         scope=req.scope if req.scope in ("all", "same_source", "cross_source") else "all",
         include_immich_external=req.include_immich_external,
     )
     return {"ok": True, "started": started, "scan": state.to_dict()}
+
+
+@app.post("/api/duplicates/verify-group")
+async def verify_duplicate_group(req: DuplicateVerifyGroupRequest) -> dict[str, Any]:
+    from backend.duplicates import verify_duplicate_group_sha1
+
+    rt = get_runtime()
+    group = req.group
+    if group is None and req.group_id:
+        group = next(
+            (g for g in rt.scan_mgr.states["duplicates"].candidates if g.get("group_id") == req.group_id),
+            None,
+        )
+    if not group:
+        raise HTTPException(status_code=404, detail="Duplicate group not found")
+    return await verify_duplicate_group_sha1(rt.cfg_mgr.get(), rt.db, group)
 
 
 @app.post("/api/duplicates/trash")

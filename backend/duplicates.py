@@ -205,7 +205,10 @@ async def scan_duplicates(
     temp_dir: Path,
     *,
     source_keys: list[str] | None = None,
-    match_mode: str = "exact",
+    match_mode: str = "metadata",
+    match_same_name_size: bool = True,
+    match_optimized_suffix: bool = True,
+    match_diff_extension: bool = False,
     scope: str = "all",
     include_immich_external: bool = False,
     progress_cb: Any = None,
@@ -213,6 +216,11 @@ async def scan_duplicates(
     """
     Scan selected Immich users & External sources for duplicate photos and videos.
     Supports N >= 2 duplicates per group (cross-source AND within the same source).
+
+    match_mode:
+      - "metadata" (Default, Zero Downloads): matches by Same Name+Size, _h265/optimized suffix variants, and/or Different Extensions.
+      - "exact": size-bucketed SHA-1 byte comparison across all selected sources.
+      - "smart": SHA-1 + Pillow dHash visual & video duration matching.
     """
     users, exts = _resolve_selected_targets(cfg, source_keys)
     total_targets = len(users) + len(exts)
@@ -427,79 +435,131 @@ async def scan_duplicates(
             "errors": errors,
         }
 
-    # 2. Fast Size-Bucketed Exact SHA-1 Hashing (only hash external files whose size collides with another file)
-    by_size: dict[int, list[int]] = defaultdict(list)
-    for idx, it in enumerate(items):
-        sb = int(it.get("size_bytes") or 0)
-        if sb > 0:
-            by_size[sb].append(idx)
-
-    external_to_hash: dict[str, list[int]] = defaultdict(list)
-    for _sb, idxs in by_size.items():
-        if len(idxs) < 2:
-            continue
-        for idx in idxs:
-            it = items[idx]
-            if it["source_kind"] == "external" and not it["sha1_hex"]:
-                external_to_hash[it["source_id"]].append(idx)
-
-    pending_cache_updates: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    total_to_hash = sum(len(v) for v in external_to_hash.values())
-    hashed_done = 0
-    for sid, idxs in external_to_hash.items():
-        src_cfg = ext_map.get(sid)
-        if not src_cfg:
-            continue
-        backend = get_storage_backend(src_cfg)
-        await _report(src_cfg.name, f"Computing SHA-1 for {len(idxs)} size-matching file(s) in {src_cfg.name}...")
-        for idx in idxs:
-            it = items[idx]
-            try:
-                sha1 = await loop.run_in_executor(None, backend.compute_sha1, it["item_id"])
-                it["sha1_hex"] = sha1
-                pending_cache_updates[sid].append(
-                    {
-                        "rel_path": it["item_id"],
-                        "size_bytes": it["size_bytes"],
-                        "mtime": it.get("mtime", 0.0),
-                        "sha1_hex": sha1,
-                        "dhash_hex": it.get("dhash_hex", ""),
-                        "duration_sec": it.get("duration_sec"),
-                        "width": it.get("width", 0),
-                        "height": it.get("height", 0),
-                    }
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.debug("SHA-1 hash skipped for %s: %s", it["path"], exc)
-            hashed_done += 1
-            if hashed_done % 25 == 0 and total_to_hash > 0:
-                await _report(
-                    src_cfg.name,
-                    f"Hashed {hashed_done}/{total_to_hash} size-matching external files...",
-                )
-
-    for sid, cache_rows in pending_cache_updates.items():
-        db.upsert_file_hashes(sid, cache_rows)
-
-    # Exact SHA-1 Union-Find
     n = len(items)
     uf = _UnionFind(n)
-    exact_groups_map: dict[tuple[str, str], list[int]] = defaultdict(list)
-    for idx, it in enumerate(items):
-        sha = it.get("sha1_hex") or ""
-        if sha:
-            exact_groups_map[(it["media_type"], sha)].append(idx)
+    pair_reasons: dict[tuple[int, int], str] = {}
+    pair_similarities: dict[tuple[int, int], int] = {}
 
-    for _k, idxs in exact_groups_map.items():
-        if len(idxs) >= 2:
-            head = idxs[0]
-            for other in idxs[1:]:
-                uf.union(head, other)
+    if match_mode == "metadata":
+        await _report("Metadata Match", f"Matching {n} indexed item(s) by filename, size & variant rules...")
+        if match_same_name_size:
+            by_name_size: dict[tuple[str, str, int], list[int]] = defaultdict(list)
+            for idx, it in enumerate(items):
+                sb = int(it.get("size_bytes") or 0)
+                fn = (it.get("filename") or "").strip().lower()
+                if sb > 0 and fn:
+                    by_name_size[(it["media_type"], fn, sb)].append(idx)
+            for _k, idxs in by_name_size.items():
+                if len(idxs) >= 2:
+                    head = idxs[0]
+                    for other in idxs[1:]:
+                        uf.union(head, other)
+                        pair = (min(head, other), max(head, other))
+                        pair_reasons[pair] = "name_size"
+
+        if match_optimized_suffix or match_diff_extension:
+            opt_suffix_re = re.compile(r"(?:_h265|_av1|_h264|_hevc|_opt)$", re.IGNORECASE)
+            by_norm_stem: dict[tuple[str, str], list[int]] = defaultdict(list)
+            for idx, it in enumerate(items):
+                ns = it.get("norm_stem") or ""
+                if ns:
+                    by_norm_stem[(it["media_type"], ns)].append(idx)
+
+            for _k, idxs in by_norm_stem.items():
+                if len(idxs) < 2 or len(idxs) > 40:
+                    continue
+                for i_pos in range(len(idxs)):
+                    a_idx = idxs[i_pos]
+                    ia = items[a_idx]
+                    stem_a = Path(ia["filename"]).stem.lower()
+                    has_opt_a = bool(opt_suffix_re.search(stem_a))
+                    for j_pos in range(i_pos + 1, len(idxs)):
+                        b_idx = idxs[j_pos]
+                        if uf.find(a_idx) == uf.find(b_idx):
+                            continue
+                        ib = items[b_idx]
+                        stem_b = Path(ib["filename"]).stem.lower()
+                        has_opt_b = bool(opt_suffix_re.search(stem_b))
+                        is_opt_variant = has_opt_a != has_opt_b or (has_opt_a and has_opt_b)
+                        is_diff_ext = (ia["ext"] or "") != (ib["ext"] or "")
+                        pair = (min(a_idx, b_idx), max(a_idx, b_idx))
+                        if match_optimized_suffix and is_opt_variant:
+                            uf.union(a_idx, b_idx)
+                            pair_reasons.setdefault(pair, "optimized_variant")
+                        elif match_diff_extension and is_diff_ext:
+                            uf.union(a_idx, b_idx)
+                            pair_reasons.setdefault(pair, "diff_extension")
+    else:
+        # 2. Fast Size-Bucketed Exact SHA-1 Hashing (only hash external files whose size collides with another file)
+        by_size: dict[int, list[int]] = defaultdict(list)
+        for idx, it in enumerate(items):
+            sb = int(it.get("size_bytes") or 0)
+            if sb > 0:
+                by_size[sb].append(idx)
+
+        external_to_hash: dict[str, list[int]] = defaultdict(list)
+        for _sb, idxs in by_size.items():
+            if len(idxs) < 2:
+                continue
+            for idx in idxs:
+                it = items[idx]
+                if it["source_kind"] == "external" and not it["sha1_hex"]:
+                    external_to_hash[it["source_id"]].append(idx)
+
+        pending_cache_updates: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        total_to_hash = sum(len(v) for v in external_to_hash.values())
+        hashed_done = 0
+        for sid, idxs in external_to_hash.items():
+            src_cfg = ext_map.get(sid)
+            if not src_cfg:
+                continue
+            backend = get_storage_backend(src_cfg)
+            await _report(src_cfg.name, f"Computing SHA-1 for {len(idxs)} size-matching file(s) in {src_cfg.name}...")
+            for idx in idxs:
+                it = items[idx]
+                try:
+                    sha1 = await loop.run_in_executor(None, backend.compute_sha1, it["item_id"])
+                    it["sha1_hex"] = sha1
+                    pending_cache_updates[sid].append(
+                        {
+                            "rel_path": it["item_id"],
+                            "size_bytes": it["size_bytes"],
+                            "mtime": it.get("mtime", 0.0),
+                            "sha1_hex": sha1,
+                            "dhash_hex": it.get("dhash_hex", ""),
+                            "duration_sec": it.get("duration_sec"),
+                            "width": it.get("width", 0),
+                            "height": it.get("height", 0),
+                        }
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("SHA-1 hash skipped for %s: %s", it["path"], exc)
+                hashed_done += 1
+                if hashed_done % 25 == 0 and total_to_hash > 0:
+                    await _report(
+                        src_cfg.name,
+                        f"Hashed {hashed_done}/{total_to_hash} size-matching external files...",
+                    )
+
+        for sid, cache_rows in pending_cache_updates.items():
+            db.upsert_file_hashes(sid, cache_rows)
+
+        # Exact SHA-1 Union-Find
+        exact_groups_map: dict[tuple[str, str], list[int]] = defaultdict(list)
+        for idx, it in enumerate(items):
+            sha = it.get("sha1_hex") or ""
+            if sha:
+                exact_groups_map[(it["media_type"], sha)].append(idx)
+
+        for _k, idxs in exact_groups_map.items():
+            if len(idxs) >= 2:
+                head = idxs[0]
+                for other in idxs[1:]:
+                    uf.union(head, other)
 
     # 3. Optional Smart Near-Duplicate Detection (re-encoded / JPG vs HEIC / _h265 vs MOV)
-    pair_similarities: dict[tuple[int, int], int] = {}
     if match_mode == "smart":
         await _report("Smart Match", "Analyzing near-duplicate filenames, timestamps & visuals...")
         photo_buckets: dict[tuple[str, str], list[int]] = defaultdict(list)
@@ -712,7 +772,26 @@ async def scan_duplicates(
         shas = {m.get("sha1_hex") or f"__none_{m['uid']}" for m in members}
         is_exact = len(shas) == 1 and not next(iter(shas)).startswith("__none_")
         sim = 100
-        if not is_exact:
+        reasons_in_group = {
+            pair_reasons[(min(a, b), max(a, b))]
+            for p_i, a in enumerate(member_idxs)
+            for b in member_idxs[p_i + 1 :]
+            if (min(a, b), max(a, b)) in pair_reasons
+        }
+
+        if is_exact:
+            match_type = "exact"
+            match_reason = "Exact identical file (SHA-1 match)"
+        elif match_mode == "metadata":
+            match_type = "metadata"
+            if "optimized_variant" in reasons_in_group:
+                match_reason = "Same base name + optimized suffix (_h265 / _av1 / _h264)"
+            elif "diff_extension" in reasons_in_group:
+                match_reason = "Same base name with different file extension"
+            else:
+                match_reason = "Same filename & exact byte size"
+        else:
+            match_type = "smart"
             sims = [
                 pair_similarities.get((min(a, b), max(a, b)), 95)
                 for p_i, a in enumerate(member_idxs)
@@ -720,6 +799,25 @@ async def scan_duplicates(
                 if (min(a, b), max(a, b)) in pair_similarities
             ]
             sim = min(sims) if sims else 95
+            match_reason = "Near-duplicate variant (visual/duration match)"
+
+        date_warning = ""
+        if match_type != "exact" and ("diff_extension" in reasons_in_group or "optimized_variant" in reasons_in_group):
+            parsed_dates: list[datetime] = []
+            for m in members:
+                raw_dt = str(m.get("created_at") or "").strip()
+                if raw_dt:
+                    try:
+                        dt = datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        parsed_dates.append(dt)
+                    except ValueError:
+                        pass
+            if len(parsed_dates) >= 2:
+                span_hours = (max(parsed_dates) - min(parsed_dates)).total_seconds() / 3600.0
+                if span_hours > 24.0:
+                    date_warning = f"Dates differ by {int(span_hours // 24)}d — verify before trashing"
 
         # Rank items so best candidate to keep appears first
         ranked = sorted(members, key=score_item_for_keep, reverse=True)
@@ -733,13 +831,10 @@ async def scan_duplicates(
             {
                 "group_id": group_id,
                 "media_type": ranked[0]["media_type"],
-                "match_type": "exact" if is_exact else "smart",
+                "match_type": match_type,
                 "similarity": sim,
-                "match_reason": (
-                    "Exact identical file (SHA-1 match)"
-                    if is_exact
-                    else "Near-duplicate variant (visual/duration match)"
-                ),
+                "match_reason": match_reason,
+                "date_mismatch_warning": date_warning,
                 "copy_count": len(ranked),
                 "has_same_source_dup": has_same_source,
                 "has_cross_source_dup": has_cross_source,
@@ -985,3 +1080,58 @@ async def trash_duplicate_selections(
         "trashed_uids": trashed_uids,
         "errors": errors,
     }
+
+
+async def verify_duplicate_group_sha1(
+    cfg: RootConfig,
+    db: Database,
+    group: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute/fetch SHA-1 hashes for items in a single duplicate group on demand."""
+    items = list(group.get("items") or [])
+    if not items:
+        return {"ok": False, "all_match": False, "hashes": {}, "detail": "Empty group"}
+
+    ext_sources = {s.id: s for s in cfg.external_sources}
+    loop = asyncio.get_running_loop()
+    hashes: dict[str, str] = {}
+
+    for it in items:
+        uid = str(it.get("uid") or "")
+        sha = str(it.get("sha1_hex") or "")
+        if not sha and it.get("source_kind") == "external":
+            sid = str(it.get("source_id") or "")
+            rel_path = str(it.get("item_id") or it.get("path") or "")
+            src_cfg = ext_sources.get(sid)
+            if src_cfg and rel_path:
+                backend = get_storage_backend(src_cfg)
+                sha = await loop.run_in_executor(None, backend.compute_sha1, rel_path)
+                it["sha1_hex"] = sha
+                db.upsert_file_hashes(
+                    sid,
+                    [
+                        {
+                            "rel_path": rel_path,
+                            "size_bytes": int(it.get("size_bytes") or 0),
+                            "mtime": float(it.get("mtime") or 0.0),
+                            "sha1_hex": sha,
+                            "dhash_hex": str(it.get("dhash_hex") or ""),
+                            "duration_sec": it.get("duration_sec"),
+                            "width": int(it.get("width") or 0),
+                            "height": int(it.get("height") or 0),
+                        }
+                    ],
+                )
+        hashes[uid] = sha
+
+    unique_hashes = {h for h in hashes.values() if h}
+    all_hashed = all(bool(hashes.get(str(it.get("uid") or ""))) for it in items)
+    all_match = all_hashed and len(unique_hashes) == 1
+    if all_match:
+        detail = f"100% SHA-1 Byte Match ({next(iter(unique_hashes))[:12]}…)"
+    elif len(unique_hashes) > 1:
+        detail = f"Different file bytes ({len(unique_hashes)} distinct SHA-1 hashes — expected if re-encoded)"
+    else:
+        detail = "Could not compute SHA-1 for all copies"
+
+    return {"ok": True, "all_match": all_match, "hashes": hashes, "detail": detail}

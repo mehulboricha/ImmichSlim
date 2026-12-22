@@ -30,7 +30,10 @@ interface DuplicateFinderTabProps {
   scanState: ScanState;
   onStartScan: (opts: {
     source_keys: string[];
-    match_mode: 'exact' | 'smart';
+    match_mode: 'metadata' | 'exact' | 'smart';
+    match_same_name_size: boolean;
+    match_optimized_suffix: boolean;
+    match_diff_extension: boolean;
     scope: 'all' | 'same_source' | 'cross_source';
     include_immich_external: boolean;
   }) => void;
@@ -83,7 +86,11 @@ export const DuplicateFinderTab: React.FC<DuplicateFinderTabProps> = ({
   }, [instances, externalSources]);
 
   const [selectedSourceKeys, setSelectedSourceKeys] = useState<string[]>([]);
-  const [matchMode, setMatchMode] = useState<'exact' | 'smart'>('exact');
+  const [matchMode, setMatchMode] = useState<'metadata' | 'exact' | 'smart'>('metadata');
+  const [matchSameNameSize, setMatchSameNameSize] = useState(true);
+  const [matchOptimizedSuffix, setMatchOptimizedSuffix] = useState(true);
+  const [matchDiffExtension, setMatchDiffExtension] = useState(false);
+  const [groupVerify, setGroupVerify] = useState<Record<string, { loading: boolean; allMatch?: boolean; text: string }>>({});
   const [scope, setScope] = useState<DupScope>('all');
   const [includeImmichExternal, setIncludeImmichExternal] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -296,12 +303,20 @@ export const DuplicateFinderTab: React.FC<DuplicateFinderTabProps> = ({
             </button>
           )}
           <button
-            disabled={loading || selectedSourceKeys.length === 0}
+            disabled={
+              loading ||
+              selectedSourceKeys.length === 0 ||
+              (matchMode === 'metadata' && !matchSameNameSize && !matchOptimizedSuffix && !matchDiffExtension)
+            }
             onClick={() => {
               setActionMsg(null);
+              setGroupVerify({});
               onStartScan({
                 source_keys: selectedSourceKeys,
                 match_mode: matchMode,
+                match_same_name_size: matchSameNameSize,
+                match_optimized_suffix: matchOptimizedSuffix,
+                match_diff_extension: matchDiffExtension,
                 scope: 'all',
                 include_immich_external: includeImmichExternal,
               });
@@ -372,40 +387,83 @@ export const DuplicateFinderTab: React.FC<DuplicateFinderTabProps> = ({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/70">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-slate-400 font-medium">Match Mode:</span>
-            <div className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-xl border border-slate-800">
-              <button
-                onClick={() => setMatchMode('exact')}
-                className={`px-3 py-1 rounded-lg font-medium transition ${
-                  matchMode === 'exact' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Exact Match (SHA-1 · Zero False Positives)
-              </button>
-              <button
-                onClick={() => setMatchMode('smart')}
-                className={`px-3 py-1 rounded-lg font-medium transition flex items-center gap-1 ${
-                  matchMode === 'smart' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Sparkles className="w-3 h-3" /> Smart Visual / Re-encode Match
-              </button>
+        <div className="space-y-2.5 pt-2 border-t border-slate-800/70">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-slate-400 font-medium">Match Mode:</span>
+              <div className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-xl border border-slate-800 flex-wrap">
+                <button
+                  onClick={() => setMatchMode('metadata')}
+                  className={`px-3 py-1 rounded-lg font-medium transition ${
+                    matchMode === 'metadata' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Fast Metadata Match (Zero Downloads)
+                </button>
+                <button
+                  onClick={() => setMatchMode('exact')}
+                  className={`px-3 py-1 rounded-lg font-medium transition ${
+                    matchMode === 'exact' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Exact SHA-1 Hash (Slow on 400GB+)
+                </button>
+                <button
+                  onClick={() => setMatchMode('smart')}
+                  className={`px-3 py-1 rounded-lg font-medium transition flex items-center gap-1 ${
+                    matchMode === 'smart' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Sparkles className="w-3 h-3" /> Smart Visual / Re-encode
+                </button>
+              </div>
             </div>
+
+            <label
+              className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer select-none"
+              title="Keep unchecked when also scanning the raw SMB/Volume external source so Immich external assets are not double-counted."
+            >
+              <input
+                type="checkbox"
+                checked={includeImmichExternal}
+                onChange={(e) => setIncludeImmichExternal(e.target.checked)}
+              />
+              Include Immich-indexed External Libraries on Users
+            </label>
           </div>
 
-          <label
-            className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer select-none"
-            title="Keep unchecked when also scanning the raw SMB/Volume external source so Immich external assets are not double-counted."
-          >
-            <input
-              type="checkbox"
-              checked={includeImmichExternal}
-              onChange={(e) => setIncludeImmichExternal(e.target.checked)}
-            />
-            Include Immich-indexed External Libraries on Users
-          </label>
+          {matchMode === 'metadata' && (
+            <div className="flex flex-wrap items-center gap-4 pl-1 text-[11px] text-slate-300">
+              <span className="text-slate-400 font-medium">Fast Rules:</span>
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={matchSameNameSize}
+                  onChange={(e) => setMatchSameNameSize(e.target.checked)}
+                />
+                Same Filename + Same Size
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={matchOptimizedSuffix}
+                  onChange={(e) => setMatchOptimizedSuffix(e.target.checked)}
+                />
+                Same Name + <code className="text-indigo-300">_h265 / _av1 / _h264</code> Suffix
+              </label>
+              <label
+                className="flex items-center gap-1.5 cursor-pointer"
+                title="Matches e.g. IMG_1234.JPG with IMG_1234.HEIC (ignores iOS Live Photo .HEIC + .MOV pairs)."
+              >
+                <input
+                  type="checkbox"
+                  checked={matchDiffExtension}
+                  onChange={(e) => setMatchDiffExtension(e.target.checked)}
+                />
+                Same Name + Different Extension (ignores Live Photo .MOV)
+              </label>
+            </div>
+          )}
         </div>
       </div>
 
@@ -709,16 +767,38 @@ export const DuplicateFinderTab: React.FC<DuplicateFinderTabProps> = ({
                       {group.copy_count} COPIES
                     </span>
                     <span
+                      title={group.match_reason}
                       className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${
                         group.match_type === 'exact'
                           ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                          : group.match_type === 'metadata'
+                          ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
                           : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
                       }`}
                     >
                       {group.match_type === 'exact'
                         ? 'Exact 100% SHA-1'
+                        : group.match_type === 'metadata'
+                        ? group.match_reason
                         : `Smart ${group.similarity}% Match`}
                     </span>
+                    {group.date_mismatch_warning && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] flex items-center gap-1">
+                        <AlertTriangle className="w-3 h-3" />
+                        {group.date_mismatch_warning}
+                      </span>
+                    )}
+                    {groupVerify[group.group_id]?.text && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] border ${
+                          groupVerify[group.group_id].allMatch
+                            ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                            : 'bg-slate-800 border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        {groupVerify[group.group_id].text}
+                      </span>
+                    )}
                     {group.source_summary?.map((ss) => (
                       <span
                         key={ss.source_key}
@@ -737,7 +817,41 @@ export const DuplicateFinderTab: React.FC<DuplicateFinderTabProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 text-[11px]">
+                  <div className="flex items-center gap-2.5 text-[11px]">
+                    {group.match_type !== 'exact' && (
+                      <button
+                        disabled={groupVerify[group.group_id]?.loading}
+                        onClick={async () => {
+                          setGroupVerify((prev) => ({
+                            ...prev,
+                            [group.group_id]: { loading: true, text: 'Hashing...' },
+                          }));
+                          try {
+                            const res = await api.verifyDuplicateGroup(group);
+                            setGroupVerify((prev) => ({
+                              ...prev,
+                              [group.group_id]: {
+                                loading: false,
+                                allMatch: res.all_match,
+                                text: res.detail,
+                              },
+                            }));
+                          } catch (e: any) {
+                            setGroupVerify((prev) => ({
+                              ...prev,
+                              [group.group_id]: {
+                                loading: false,
+                                allMatch: false,
+                                text: e.message || 'Verify failed',
+                              },
+                            }));
+                          }
+                        }}
+                        className="text-cyan-300 hover:underline"
+                      >
+                        {groupVerify[group.group_id]?.loading ? 'Verifying...' : 'Verify SHA-1'}
+                      </button>
+                    )}
                     <button
                       onClick={() => {
                         setMarkedUids((prev) => {

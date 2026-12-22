@@ -362,9 +362,10 @@ export interface DuplicateItem {
 export interface DuplicateGroup {
   group_id: string;
   media_type: 'photo' | 'video';
-  match_type: 'exact' | 'smart';
+  match_type: 'metadata' | 'exact' | 'smart';
   similarity: number;
   match_reason: string;
+  date_mismatch_warning?: string;
   copy_count: number;
   has_same_source_dup: boolean;
   has_cross_source_dup: boolean;

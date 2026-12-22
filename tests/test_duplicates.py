@@ -218,3 +218,85 @@ async def test_smart_near_duplicate_detection_photos_and_videos(tmp_path: Path) 
     assert {it["filename"] for it in photo_grp["items"]} == {"BEACH.png", "BEACH.jpg"}
     assert {it["filename"] for it in video_grp["items"]} == {"TRIP.MOV", "TRIP_h265.mp4"}
     db.close()
+
+
+async def test_fast_metadata_mode_zero_hashing_and_per_group_verify(tmp_path: Path) -> None:
+    from backend.duplicates import verify_duplicate_group_sha1
+
+    ext_dir = tmp_path / "fast_share"
+    ext_dir.mkdir()
+    same_bytes = b"same-content-bytes-12345"
+
+    # 1. Same name + same size
+    f_ext = ext_dir / "VACATION.jpg"
+    f_ext.write_bytes(same_bytes)
+
+    # 2. Same base name + _h265 suffix
+    v_orig = ext_dir / "CLIP.MOV"
+    v_opt = ext_dir / "CLIP_h265.mp4"
+    v_orig.write_bytes(b"orig-mov-bigger")
+    v_opt.write_bytes(b"h265-smaller")
+
+    # 3. Same base name + different extension (BEACH.jpg vs BEACH.heic) with >24h date gap -> date warning
+    p_jpg = ext_dir / "BEACH.jpg"
+    p_heic = ext_dir / "BEACH.heic"
+    p_jpg.write_bytes(b"beach-jpg-bytes")
+    p_heic.write_bytes(b"beach-heic-bytes")
+
+    # 4. iOS Live Photo pair (IMG_LIVE.HEIC [photo] + IMG_LIVE.MOV [video]) must NOT be flagged!
+    live_still = ext_dir / "IMG_LIVE.HEIC"
+    live_mov = ext_dir / "IMG_LIVE.MOV"
+    live_still.write_bytes(b"live-heic")
+    live_mov.write_bytes(b"live-mov")
+
+    ts1 = datetime(2024, 1, 1, 12, 0, tzinfo=timezone.utc).timestamp()
+    ts_old = datetime(2023, 1, 1, 12, 0, tzinfo=timezone.utc).timestamp()
+    for f in (f_ext, v_orig, v_opt, p_jpg, live_still, live_mov):
+        os.utime(f, (ts1, ts1))
+    os.utime(p_heic, (ts_old, ts_old))
+
+    u1 = ImmichUserConfig(id="u1", name="User 1", user_type="admin", api_key="k1")
+    inst = ImmichInstanceConfig(id="inst1", name="Pi", server_url="http://immich.local:2283", users=[u1])
+    ext = ExternalSourceConfig(id="ext_fast", name="FastShare", source_type="volume", volume_path=str(ext_dir))
+    cfg = RootConfig(immich_instances=[inst], external_sources=[ext])
+    db = Database(tmp_path / "fast.db")
+
+    b64_same, _ = _sha1_b64_and_hex(same_bytes)
+    u1_assets = [
+        {
+            "id": "u1-vac",
+            "type": "IMAGE",
+            "originalFileName": "VACATION.jpg",
+            "checksum": b64_same,
+            "fileCreatedAt": "2024-01-01T12:00:00Z",
+            "exifInfo": {"fileSizeInByte": len(same_bytes)},
+        }
+    ]
+
+    with (
+        patch("backend.duplicates.ImmichClient.search_all_assets_for_dedup", new=AsyncMock(return_value=u1_assets)),
+        patch("backend.external_source.VolumeBackend.compute_sha1", side_effect=AssertionError("Must not hash during metadata scan")),
+    ):
+        res = await scan_duplicates(
+            cfg,
+            db,
+            tmp_path / ".temp",
+            source_keys=["user:u1", "ext:ext_fast"],
+            match_mode="metadata",
+            match_same_name_size=True,
+            match_optimized_suffix=True,
+            match_diff_extension=True,
+        )
+
+    assert res["group_count"] == 3  # VACATION, CLIP/_h265, BEACH; Live Photo pair is NOT flagged
+    vac_grp = next(g for g in res["groups"] if g["items"][0]["filename"] == "VACATION.jpg")
+    beach_grp = next(g for g in res["groups"] if g["items"][0]["norm_stem"] == "beach")
+    assert vac_grp["match_type"] == "metadata"
+    assert "Dates differ" in beach_grp["date_mismatch_warning"]
+
+    # On-demand SHA-1 verification for a single group works cleanly
+    ver = await verify_duplicate_group_sha1(cfg, db, vac_grp)
+    assert ver["ok"] is True
+    assert ver["all_match"] is True
+    assert "100% SHA-1 Byte Match" in ver["detail"]
+    db.close()
