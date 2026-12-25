@@ -77,3 +77,38 @@ def verify_session_token(token: str | None, secret: str) -> dict[str, Any] | Non
         return payload
     except Exception:
         return None
+
+
+class LoginRateLimiter:
+    """In-memory per-IP & per-username progressive cooldown after failed logins."""
+
+    def __init__(self, max_attempts: int = 5) -> None:
+        self.max_attempts = max_attempts
+        self._failures: dict[str, tuple[int, float]] = {}
+
+    def check_allowed(self, ip: str, username: str) -> tuple[bool, int]:
+        """Return (allowed, retry_after_sec)."""
+        now = time.time()
+        max_wait = 0
+        for key in (f"ip:{ip}", f"user:{username.lower()}"):
+            count, unlock_at = self._failures.get(key, (0, 0.0))
+            if unlock_at > now:
+                max_wait = max(max_wait, int(unlock_at - now) + 1)
+        if max_wait > 0:
+            return False, max_wait
+        return True, 0
+
+    def record_failure(self, ip: str, username: str) -> None:
+        now = time.time()
+        for key in (f"ip:{ip}", f"user:{username.lower()}"):
+            count, _ = self._failures.get(key, (0, 0.0))
+            count += 1
+            cooldown = 0.0
+            if count >= self.max_attempts:
+                step = min(4, count - self.max_attempts)
+                cooldown = float(15 * (2**step))
+            self._failures[key] = (count, now + cooldown)
+
+    def record_success(self, ip: str, username: str) -> None:
+        self._failures.pop(f"ip:{ip}", None)
+        self._failures.pop(f"user:{username.lower()}", None)

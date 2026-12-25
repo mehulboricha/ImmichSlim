@@ -285,37 +285,60 @@ export default function App() {
     loadAll();
   }, [loadAll]);
 
-  // Real-time WebSocket stream (only when authenticated)
+  // Real-time WebSocket stream with automatic exponential-backoff reconnect
   useEffect(() => {
     if (!authStatus?.authenticated) return;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
-    ws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(evt.data);
-        if (msg.type === 'state') {
-          setPipeline(msg.data);
-          if (!msg.data.running && msg.data.processed > 0) {
-            api.getDashboardStats().then(setStats).catch(() => {});
-            api.getHistory({ limit: '300' }).then(setHistory).catch(() => {});
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    let retryTimer: number | undefined;
+    let attempt = 0;
+
+    const connect = () => {
+      if (cancelled) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
+      ws.onopen = () => {
+        attempt = 0;
+      };
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.type === 'state') {
+            setPipeline(msg.data);
+            if (!msg.data.running && msg.data.processed > 0) {
+              api.getDashboardStats().then(setStats).catch(() => {});
+              api.getHistory({ limit: '300' }).then(setHistory).catch(() => {});
+            }
+          } else if (msg.type === 'scan_state') {
+            if (msg.data?.internal && msg.data?.external) {
+              setScanStates((prev) => ({
+                ...prev,
+                internal: msg.data.internal,
+                external: msg.data.external,
+                duplicates: msg.data.duplicates || prev.duplicates,
+              }));
+            }
+          } else if (msg.type === 'log') {
+            setLogs((prev) => [...prev.slice(-300), msg.data]);
           }
-        } else if (msg.type === 'scan_state') {
-          if (msg.data?.internal && msg.data?.external) {
-            setScanStates((prev) => ({
-              ...prev,
-              internal: msg.data.internal,
-              external: msg.data.external,
-              duplicates: msg.data.duplicates || prev.duplicates,
-            }));
-          }
-        } else if (msg.type === 'log') {
-          setLogs((prev) => [...prev.slice(-300), msg.data]);
+        } catch {
+          // ignore parse errors
         }
-      } catch {
-        // ignore parse errors
-      }
+      };
+      ws.onclose = () => {
+        if (cancelled) return;
+        const delayMs = Math.min(15000, 1000 * Math.pow(2, attempt));
+        attempt += 1;
+        retryTimer = window.setTimeout(connect, delayMs);
+      };
     };
-    return () => ws.close();
+
+    connect();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      ws?.close();
+    };
   }, [authStatus?.authenticated]);
 
   // Keyboard shortcuts 1-7

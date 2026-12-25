@@ -59,7 +59,8 @@ class Database:
                     finished_at TEXT,
                     error_message TEXT DEFAULT '',
                     undone INTEGER NOT NULL DEFAULT 0,
-                    report_json TEXT DEFAULT '{}'
+                    report_json TEXT DEFAULT '{}',
+                    pending_items_json TEXT DEFAULT '[]'
                 );
                 """
             )
@@ -122,7 +123,15 @@ class Database:
                     rel_path TEXT NOT NULL,
                     size_bytes INTEGER NOT NULL,
                     mtime REAL NOT NULL,
-                    duration_sec REAL NOT NULL,
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    exif_create_date TEXT DEFAULT '',
+                    codec TEXT DEFAULT '',
+                    width INTEGER NOT NULL DEFAULT 0,
+                    height INTEGER NOT NULL DEFAULT 0,
+                    fps REAL NOT NULL DEFAULT 0.0,
+                    is_hdr INTEGER NOT NULL DEFAULT 0,
+                    bitrate_bps INTEGER NOT NULL DEFAULT 0,
+                    content_id TEXT DEFAULT '',
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (source_id, rel_path)
                 );
@@ -149,14 +158,24 @@ class Database:
             for stmt in (
                 "ALTER TABLE jobs ADD COLUMN undone INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE jobs ADD COLUMN report_json TEXT DEFAULT '{}'",
+                "ALTER TABLE jobs ADD COLUMN pending_items_json TEXT DEFAULT '[]'",
                 "ALTER TABLE asset_history ADD COLUMN undone INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE asset_history ADD COLUMN settings_sig TEXT DEFAULT ''",
+                "ALTER TABLE external_probe_cache ADD COLUMN exif_create_date TEXT DEFAULT ''",
+                "ALTER TABLE external_probe_cache ADD COLUMN codec TEXT DEFAULT ''",
+                "ALTER TABLE external_probe_cache ADD COLUMN width INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE external_probe_cache ADD COLUMN height INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE external_probe_cache ADD COLUMN fps REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE external_probe_cache ADD COLUMN is_hdr INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE external_probe_cache ADD COLUMN bitrate_bps INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE external_probe_cache ADD COLUMN content_id TEXT DEFAULT ''",
             ):
                 try:
                     cur.execute(stmt)
                 except sqlite3.OperationalError:
                     pass
             self._conn.commit()
+        self.prune_old_load_samples(days=7)
 
     def close(self) -> None:
         with self._lock:
@@ -198,6 +217,7 @@ class Database:
             "error_message",
             "undone",
             "report_json",
+            "pending_items_json",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
@@ -526,6 +546,87 @@ class Database:
             "by_action": [dict(r) for r in by_action],
         }
 
+    def get_cached_probe(self, source_id: str) -> dict[str, dict[str, Any]]:
+        """Load extended cached probe metadata for an external source."""
+        if not source_id:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT rel_path, size_bytes, mtime, duration_sec, exif_create_date,
+                       codec, width, height, fps, is_hdr, bitrate_bps, content_id
+                FROM external_probe_cache WHERE source_id = ?
+                """,
+                (source_id,),
+            ).fetchall()
+        return {
+            r["rel_path"]: {
+                "size_bytes": int(r["size_bytes"]),
+                "mtime": float(r["mtime"]),
+                "duration_sec": float(r["duration_sec"]),
+                "exif_create_date": str(r["exif_create_date"] or ""),
+                "codec": str(r["codec"] or ""),
+                "width": int(r["width"] or 0),
+                "height": int(r["height"] or 0),
+                "fps": float(r["fps"] or 0.0),
+                "is_hdr": bool(r["is_hdr"]),
+                "bitrate_bps": int(r["bitrate_bps"] or 0),
+                "content_id": str(r["content_id"] or ""),
+            }
+            for r in rows
+        }
+
+    def upsert_probe_entries(self, source_id: str, entries: list[dict[str, Any]]) -> None:
+        """Batch-store extended probe metadata keyed by (source_id, rel_path)."""
+        if not source_id or not entries:
+            return
+        now_iso = _utc_now_iso()
+        payload = [
+            (
+                source_id,
+                str(e["rel_path"]),
+                int(e.get("size_bytes", 0)),
+                float(e.get("mtime", 0.0)),
+                float(e.get("duration_sec", 0.0)),
+                str(e.get("exif_create_date", "")),
+                str(e.get("codec", "")),
+                int(e.get("width", 0)),
+                int(e.get("height", 0)),
+                float(e.get("fps", 0.0)),
+                int(bool(e.get("is_hdr", False))),
+                int(e.get("bitrate_bps", 0)),
+                str(e.get("content_id", "")),
+                now_iso,
+            )
+            for e in entries
+        ]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO external_probe_cache (
+                    source_id, rel_path, size_bytes, mtime, duration_sec,
+                    exif_create_date, codec, width, height, fps, is_hdr,
+                    bitrate_bps, content_id, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_id, rel_path) DO UPDATE SET
+                    size_bytes = excluded.size_bytes,
+                    mtime = excluded.mtime,
+                    duration_sec = excluded.duration_sec,
+                    exif_create_date = CASE WHEN excluded.exif_create_date != '' THEN excluded.exif_create_date ELSE external_probe_cache.exif_create_date END,
+                    codec = CASE WHEN excluded.codec != '' THEN excluded.codec ELSE external_probe_cache.codec END,
+                    width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE external_probe_cache.width END,
+                    height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE external_probe_cache.height END,
+                    fps = CASE WHEN excluded.fps > 0 THEN excluded.fps ELSE external_probe_cache.fps END,
+                    is_hdr = CASE WHEN excluded.is_hdr = 1 THEN 1 ELSE external_probe_cache.is_hdr END,
+                    bitrate_bps = CASE WHEN excluded.bitrate_bps > 0 THEN excluded.bitrate_bps ELSE external_probe_cache.bitrate_bps END,
+                    content_id = CASE WHEN excluded.content_id != '' THEN excluded.content_id ELSE external_probe_cache.content_id END,
+                    updated_at = excluded.updated_at
+                """,
+                payload,
+            )
+            self._conn.commit()
+
     def get_cached_mov_durations(self, source_id: str) -> dict[str, tuple[int, float, float]]:
         """Load cached (size_bytes, mtime, duration_sec) for an external source."""
         if not source_id:
@@ -663,6 +764,56 @@ class Database:
             )
             self._conn.commit()
 
+    def prune_old_load_samples(self, days: int = 7) -> int:
+        """Delete load_samples older than N days to keep SQLite compact."""
+        from datetime import timedelta
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM load_samples WHERE timestamp < ?", (cutoff,))
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def create_vacuum_backup(self, out_path: Path) -> Path:
+        """Create a consistent online SQLite snapshot via VACUUM INTO."""
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if out_path.exists():
+            out_path.unlink()
+        escaped = str(out_path.resolve()).replace("'", "''")
+        with self._lock:
+            self._conn.execute(f"VACUUM INTO '{escaped}'")
+        return out_path
+
+    def mark_stale_jobs_interrupted(self) -> int:
+        """Transition any running/paused jobs left over from a crash to 'interrupted'."""
+        now_iso = _utc_now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE jobs SET status = 'interrupted', finished_at = ?
+                WHERE status IN ('running', 'paused')
+                """,
+                (now_iso,),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def get_interrupted_jobs(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Return recent interrupted jobs that have saved pending items."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, mode, source_name, profile_id, dry_run, status,
+                       total_items, processed_items, succeeded_items, skipped_items, failed_items,
+                       started_at, finished_at
+                FROM jobs
+                WHERE status = 'interrupted'
+                ORDER BY started_at DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def get_recent_load_samples(self, limit: int = 120) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -793,6 +944,33 @@ class Database:
             elif at == "android_motion_strip":
                 android_motion += 1
 
+        user_cutoffs: dict[str, str] = {}
+        if job["mode"] == "internal":
+            for r in rows:
+                if r["status"] == "success" and r["action_type"] in (
+                    "photo_convert",
+                    "video_convert",
+                    "android_motion_strip",
+                ):
+                    u_name = str(r["user_or_share"] or "")
+                    if not u_name:
+                        continue
+                    dt_str = ""
+                    try:
+                        om = json.loads(r["original_meta_json"] or "{}")
+                        dt_str = str(om.get("creation_date") or om.get("created_at") or "")
+                    except Exception:
+                        pass
+                    if not dt_str:
+                        dt_str = str(r["created_at"] or "")
+                    day = dt_str[:10] if len(dt_str) >= 10 else ""
+                    if day and day > user_cutoffs.get(u_name, ""):
+                        user_cutoffs[u_name] = day
+
+        safe_iphone_cutoffs = [
+            {"user": u, "cutoff_date": d} for u, d in sorted(user_cutoffs.items())
+        ]
+
         # Heuristic runtime estimate: ~0.4s/photo, ~0.2s/live strip, videos based on avg_fps (assume ~45s avg clip at 30fps = 1350 frames)
         est_seconds = photos * 0.4 + (ios_live + android_motion) * 0.2 + (sdr_videos + hdr_videos) * (1350.0 / max(10.0, avg_fps))
         return {
@@ -813,5 +991,6 @@ class Database:
             "estimated_saved_gb": round(est_saved_bytes / (1024**3), 2),
             "historical_avg_fps": round(avg_fps, 1),
             "estimated_runtime_minutes": round(est_seconds / 60.0, 1),
+            "safe_iphone_cutoffs": safe_iphone_cutoffs,
             "items": report_items,
         }

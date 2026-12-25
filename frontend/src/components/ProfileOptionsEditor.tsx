@@ -389,6 +389,21 @@ export const ProfileOptionsEditor: React.FC<ProfileOptionsEditorProps> = ({
                     className="input-field text-xs"
                   />
                 </div>
+                <div className="col-span-2 pt-1">
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(profile.photo.skip_hdr_gain_map_photos)}
+                      onChange={(e) =>
+                        onChange({
+                          ...profile,
+                          photo: { ...profile.photo, skip_hdr_gain_map_photos: e.target.checked },
+                        })
+                      }
+                    />
+                    Skip Ultra HDR / Apple Gain-Map photos (preserves HDR gain map)
+                  </label>
+                </div>
               </div>
             </div>
 
@@ -593,6 +608,19 @@ export const ProfileOptionsEditor: React.FC<ProfileOptionsEditorProps> = ({
                       }
                     />
                     Smart Pre-Skip if already target codec &amp; &lt;= target resolution
+                  </label>
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={profile.video.skip_high_fps_slowmo ?? true}
+                      onChange={(e) =>
+                        onChange({
+                          ...profile,
+                          video: { ...profile.video, skip_high_fps_slowmo: e.target.checked },
+                        })
+                      }
+                    />
+                    Skip high-FPS Slow-Mo (&gt;= {profile.video.slowmo_fps_threshold ?? 65}fps)
                   </label>
                 </div>
               </div>

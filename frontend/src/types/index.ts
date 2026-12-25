@@ -21,6 +21,7 @@ export interface PhotoOptions {
   raw_policy: 'skip' | 'convert';
   color_profile: 'preserve' | 'srgb';
   filename_suffix: string;
+  skip_hdr_gain_map_photos?: boolean;
 }
 
 export interface VideoOptions {
@@ -44,6 +45,8 @@ export interface VideoOptions {
   skip_optimized_suffixes: string[];
   skip_if_already_target_codec: boolean;
   skip_if_max_bitrate_mbps: number | null;
+  skip_high_fps_slowmo?: boolean;
+  slowmo_fps_threshold?: number;
 }
 
 export interface LivePhotoOptions {
@@ -161,6 +164,9 @@ export interface RootConfig {
     prevent_mac_sleep: boolean;
     pause_on_low_battery: boolean;
     min_battery_percent: number;
+    skip_edited_assets?: boolean;
+    skip_manual_faces?: boolean;
+    min_temp_free_gb?: number;
   };
   load_guard: LoadGuardConfig;
   immich_instances: ImmichInstanceConfig[];

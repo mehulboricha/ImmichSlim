@@ -68,3 +68,23 @@ class PowerGuard:
         if not pause_on_low_battery or not status["on_battery"] or status["percent"] is None:
             return False, status
         return status["percent"] < min_battery_percent, status
+
+    def get_memory_pressure(self) -> str:
+        """Return macOS memory pressure state: 'normal', 'warn', or 'critical'."""
+        if platform.system() != "Darwin":
+            return "normal"
+        try:
+            res = subprocess.run(
+                ["memory_pressure", "-Q"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            out = (res.stdout or "").lower()
+            if "critical" in out:
+                return "critical"
+            if "warn" in out:
+                return "warn"
+            return "normal"
+        except Exception:
+            return "normal"

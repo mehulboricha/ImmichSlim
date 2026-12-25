@@ -20,6 +20,27 @@ export const MetadataInspectorTab: React.FC<MetadataInspectorTabProps> = ({
   const [visError, setVisError] = useState('');
   const [visData, setVisData] = useState<any>(null);
   const [splitPct, setSplitPct] = useState(50);
+  const [benchLoading, setBenchLoading] = useState(false);
+  const [benchData, setBenchData] = useState<any>(null);
+
+  const run10sBenchmark = () => {
+    if (!visualTarget || visualTarget.item.media_type !== 'video') return;
+    const { item } = visualTarget;
+    setBenchLoading(true);
+    setVisError('');
+    api
+      .runBenchmark({
+        mode: item.mode,
+        item_id: item.id,
+        filename: item.filename,
+        user_id: item.user_id || '',
+        source_id: item.source_id || '',
+        profile_ids: ['immichslim_default', '4k_archival'],
+      })
+      .then((res) => setBenchData(res))
+      .catch((err) => setVisError(err.message))
+      .finally(() => setBenchLoading(false));
+  };
 
   useEffect(() => {
     if (!visualTarget) return;
@@ -84,6 +105,15 @@ export const MetadataInspectorTab: React.FC<MetadataInspectorTabProps> = ({
             Interactive Before/After split-slider + SSIM/PSNR quality verification and side-by-side metadata diff
           </p>
         </div>
+        {visualTarget?.item.media_type === 'video' && (
+          <button
+            onClick={run10sBenchmark}
+            disabled={benchLoading}
+            className="btn-secondary text-xs py-1.5 px-3"
+          >
+            {benchLoading ? 'Benchmarking 10s clip...' : '10s Quick Profile Benchmark'}
+          </button>
+        )}
 
         {succeeded.length > 0 && (
           <select
@@ -99,6 +129,38 @@ export const MetadataInspectorTab: React.FC<MetadataInspectorTabProps> = ({
           </select>
         )}
       </div>
+
+      {/* 10s Quick Profile Benchmark Results */}
+      {benchData?.results && (
+        <div className="glass-card p-5 space-y-3 border-emerald-500/30">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-white">
+              10s Quick Profile Benchmark — {benchData.filename} ({benchData.hdr_format})
+            </h3>
+            <span className="text-xs text-slate-400">
+              Slice: {benchData.clip_start_sec}s – {(benchData.clip_start_sec + benchData.clip_duration_sec).toFixed(1)}s · Full Original: {formatBytes(benchData.original_size)}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {benchData.results.map((r: any) => (
+              <div key={r.profile_id} className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between font-semibold text-white">
+                  <span>{r.profile_name}</span>
+                  <span className="text-emerald-400">-{r.projected_savings_pct}% projected</span>
+                </div>
+                <div className="text-slate-400">
+                  Encoder: <span className="text-slate-200">{r.encoder}</span> · {r.encoding_fps} fps ({r.elapsed_sec}s)
+                </div>
+                <div className="text-slate-400">
+                  Projected Size: <span className="text-slate-200">{formatBytes(r.projected_new_size)}</span> · SSIM:{' '}
+                  <span className="text-indigo-300">{r.ssim ?? '—'}</span> · PSNR:{' '}
+                  <span className="text-indigo-300">{r.psnr_db ?? '—'} dB</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Interactive Before / After Visual Quality Preview + SSIM/PSNR */}
       {(visLoading || visError || visData) && (

@@ -30,7 +30,7 @@ interface DuplicateFinderTabProps {
   scanState: ScanState;
   onStartScan: (opts: {
     source_keys: string[];
-    match_mode: 'metadata' | 'exact' | 'smart';
+    match_mode: 'metadata' | 'exact' | 'smart' | 'immich_ml';
     match_same_name_size: boolean;
     match_optimized_suffix: boolean;
     match_diff_extension: boolean;
@@ -86,7 +86,7 @@ export const DuplicateFinderTab: React.FC<DuplicateFinderTabProps> = ({
   }, [instances, externalSources]);
 
   const [selectedSourceKeys, setSelectedSourceKeys] = useState<string[]>([]);
-  const [matchMode, setMatchMode] = useState<'metadata' | 'exact' | 'smart'>('metadata');
+  const [matchMode, setMatchMode] = useState<'metadata' | 'exact' | 'smart' | 'immich_ml'>('metadata');
   const [matchSameNameSize, setMatchSameNameSize] = useState(true);
   const [matchOptimizedSuffix, setMatchOptimizedSuffix] = useState(true);
   const [matchDiffExtension, setMatchDiffExtension] = useState(false);
@@ -415,6 +415,14 @@ export const DuplicateFinderTab: React.FC<DuplicateFinderTabProps> = ({
                   }`}
                 >
                   <Sparkles className="w-3 h-3" /> Smart Visual / Re-encode (Slower)
+                </button>
+                <button
+                  onClick={() => setMatchMode('immich_ml')}
+                  className={`px-3 py-1 rounded-lg font-medium transition ${
+                    matchMode === 'immich_ml' ? 'bg-purple-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Immich Native ML (Server-Side)
                 </button>
               </div>
             </div>

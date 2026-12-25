@@ -7,9 +7,11 @@ import copy
 import hmac
 import json
 import logging
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from backend.auth import (
     SESSION_COOKIE_NAME,
+    LoginRateLimiter,
     create_session_token,
     hash_password,
     verify_password,
@@ -48,6 +51,7 @@ from backend.external_source import (
 from backend.immich_client import ImmichClient
 from backend.load_guard import LoadGuard, get_local_host_load
 from backend.media_engine import (
+    benchmark_video_sample,
     convert_photo,
     convert_video,
     generate_visual_comparison,
@@ -151,8 +155,9 @@ async def _background_load_poller(rt: AppRuntime) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     rt = get_runtime()
-    # Automatic lifecycle cleanup on server startup
+    # Automatic lifecycle cleanup on server startup + recover stale jobs
     rt.temp_mgr.startup_sweep()
+    rt.db.mark_stale_jobs_interrupted()
     rt._load_task = asyncio.create_task(_background_load_poller(rt))
     try:
         yield
@@ -168,7 +173,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="ImmichSlim",
-    version="1.0.0",
+    version="1.2.0",
     description="High-Performance Multi-User Immich Media Optimizer & Archiver",
     lifespan=lifespan,
 )
@@ -198,6 +203,31 @@ def _is_request_authenticated(request_headers: Any, cookies: dict[str, str]) -> 
     return payload is not None and payload.get("sub") == cfg.auth.username
 
 
+_LOGIN_LIMITER = LoginRateLimiter(max_attempts=5)
+
+
+def _is_https_request(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto", "").lower()
+    return request.url.scheme == "https" or proto == "https"
+
+
+def _validate_csrf_origin(request: Request) -> bool:
+    """Validate Origin/Referer matches Host on state-mutating cookie-authenticated requests."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return True
+    if request.headers.get("authorization", "").lower().startswith("bearer "):
+        return True
+    origin = request.headers.get("origin") or request.headers.get("referer")
+    if not origin:
+        return True
+    host_hdr = (request.headers.get("host") or "").split(":")[0].lower()
+    if not host_hdr:
+        return True
+    parsed = urlparse(origin)
+    origin_host = (parsed.hostname or "").lower()
+    return not origin_host or origin_host == host_hdr
+
+
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next: Any) -> Response:
     path = request.url.path
@@ -207,6 +237,8 @@ async def auth_middleware(request: Request, call_next: Any) -> Response:
         return await call_next(request)
     if not _is_request_authenticated(request.headers, request.cookies):
         return JSONResponse(status_code=401, content={"detail": "Authentication required"})
+    if not _validate_csrf_origin(request):
+        return JSONResponse(status_code=403, content={"detail": "CSRF origin mismatch"})
     return await call_next(request)
 
 
@@ -340,14 +372,24 @@ def auth_status(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/auth/login")
-def auth_login(req: LoginRequest, response: Response) -> dict[str, Any]:
+def auth_login(req: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
     rt = get_runtime()
     cfg = rt.cfg_mgr.get()
+    client_ip = (request.client.host if request.client else "") or "local"
+    allowed, retry_after = _LOGIN_LIMITER.check_allowed(client_ip, req.username.strip())
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed login attempts. Try again in {retry_after}s.",
+            headers={"Retry-After": str(retry_after)},
+        )
     user_ok = hmac.compare_digest(req.username.strip(), cfg.auth.username)
     pass_ok = verify_password(req.password, cfg.auth.password_hash)
     if not (user_ok and pass_ok):
+        _LOGIN_LIMITER.record_failure(client_ip, req.username.strip())
         raise HTTPException(status_code=401, detail="Invalid username or password")
 
+    _LOGIN_LIMITER.record_success(client_ip, req.username.strip())
     token = create_session_token(
         cfg.auth.username, cfg.auth.session_secret, ttl_hours=cfg.auth.session_ttl_hours
     )
@@ -356,6 +398,7 @@ def auth_login(req: LoginRequest, response: Response) -> dict[str, Any]:
         value=token,
         httponly=True,
         samesite="lax",
+        secure=_is_https_request(request),
         max_age=cfg.auth.session_ttl_hours * 3600,
         path="/",
     )
@@ -373,7 +416,9 @@ def auth_logout(response: Response) -> dict[str, Any]:
 
 
 @app.post("/api/auth/change-credentials")
-def auth_change_credentials(req: ChangeCredentialsRequest, response: Response) -> dict[str, Any]:
+def auth_change_credentials(
+    req: ChangeCredentialsRequest, request: Request, response: Response
+) -> dict[str, Any]:
     rt = get_runtime()
     cfg = copy.deepcopy(rt.cfg_mgr.get())
     if not verify_password(req.current_password, cfg.auth.password_hash):
@@ -397,6 +442,7 @@ def auth_change_credentials(req: ChangeCredentialsRequest, response: Response) -
         value=token,
         httponly=True,
         samesite="lax",
+        secure=_is_https_request(request),
         max_age=saved.auth.session_ttl_hours * 3600,
         path="/",
     )
@@ -1307,6 +1353,75 @@ async def visual_preview(req: VisualPreviewRequest) -> dict[str, Any]:
             "profile_name": prof.name,
             "hdr_format": orig_probe.hdr_format,
         }
+
+
+class BenchmarkRequest(BaseModel):
+    mode: str
+    item_id: str
+    filename: str
+    user_id: str = ""
+    source_id: str = ""
+    profile_ids: list[str] = Field(default_factory=lambda: ["immichslim_default", "4k_archival"])
+
+
+@app.post("/api/inspector/benchmark")
+async def inspector_benchmark(req: BenchmarkRequest) -> dict[str, Any]:
+    rt = get_runtime()
+    cfg = rt.cfg_mgr.get()
+    profiles = [cfg.get_profile(pid) for pid in req.profile_ids[:2]] or [cfg.get_profile("immichslim_default")]
+    loop = asyncio.get_running_loop()
+    with rt.temp_mgr.asset_scope(f"bench_{req.item_id[:20]}") as work_dir:
+        src_local = work_dir / req.filename
+        if req.mode == "internal":
+            found = cfg.find_user(req.user_id)
+            if not found:
+                raise HTTPException(status_code=404, detail="User not found")
+            _inst, user = found
+            await ImmichClient(user.server_url, user.api_key).download_original(req.item_id, src_local)
+        else:
+            src_cfg = next((s for s in cfg.external_sources if s.id == req.source_id), None)
+            if not src_cfg:
+                raise HTTPException(status_code=404, detail="External source not found")
+            await loop.run_in_executor(None, get_storage_backend(src_cfg).copy_to_temp, req.item_id, src_local)
+        orig_probe = await loop.run_in_executor(None, probe_media, src_local)
+        result = await loop.run_in_executor(None, benchmark_video_sample, src_local, profiles, work_dir, orig_probe)
+        return {**result, "filename": req.filename}
+
+
+@app.post("/api/system/backup")
+def system_backup() -> Response:
+    rt = get_runtime()
+    cfg = rt.cfg_mgr.get()
+    with rt.temp_mgr.asset_scope("backup_export") as work_dir:
+        db_snap = rt.db.create_vacuum_backup(work_dir / "immichslim.db")
+        zip_path = work_dir / "immichslim_backup.zip"
+        sanitized_cfg = json.dumps(mask_config(cfg), indent=2)
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(db_snap, arcname="immichslim.db")
+            zf.writestr("config_sanitized.json", sanitized_cfg)
+        data = zip_path.read_bytes()
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="immichslim_backup.zip"'},
+    )
+
+
+@app.get("/api/jobs/interrupted")
+def list_interrupted_jobs() -> list[dict[str, Any]]:
+    return get_runtime().db.get_interrupted_jobs()
+
+
+@app.post("/api/jobs/{job_id}/resume")
+async def resume_interrupted_job_endpoint(job_id: str) -> dict[str, Any]:
+    rt = get_runtime()
+    try:
+        new_job_id = await rt.pipeline.resume_interrupted_job(rt.cfg_mgr.get(), job_id)
+        return {"ok": True, "job_id": new_job_id, "resumed_from": job_id}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.get("/api/jobs/logs")

@@ -53,6 +53,7 @@ class PhotoConversionOptions(BaseModel):
     raw_policy: Literal["skip", "convert"] = "skip"
     color_profile: Literal["preserve", "srgb"] = "preserve"
     filename_suffix: str = ""
+    skip_hdr_gain_map_photos: bool = False
 
 
 class VideoConversionOptions(BaseModel):
@@ -78,6 +79,8 @@ class VideoConversionOptions(BaseModel):
     )
     skip_if_already_target_codec: bool = True
     skip_if_max_bitrate_mbps: float | None = Field(default=None, ge=0.5, le=200.0)
+    skip_high_fps_slowmo: bool = True
+    slowmo_fps_threshold: float = Field(default=65.0, ge=30.0, le=240.0)
 
 
 class LivePhotoOptions(BaseModel):
@@ -246,6 +249,9 @@ class PerformanceConfig(BaseModel):
     prevent_mac_sleep: bool = True
     pause_on_low_battery: bool = False
     min_battery_percent: int = Field(default=25, ge=5, le=95)
+    skip_edited_assets: bool = True
+    skip_manual_faces: bool = False
+    min_temp_free_gb: float = Field(default=2.0, ge=0.5, le=100.0)
 
 
 class LoadGuardConfig(BaseModel):

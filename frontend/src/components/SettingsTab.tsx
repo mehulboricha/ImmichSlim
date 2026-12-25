@@ -1119,6 +1119,56 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   className="input-field w-20"
                 />
               </div>
+              <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draft.performance.skip_edited_assets ?? true}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      performance: { ...draft.performance, skip_edited_assets: e.target.checked },
+                    })
+                  }
+                />
+                Skip Immich assets with non-destructive edits (crop/filter/rotate)
+              </label>
+              <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.performance.skip_manual_faces)}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      performance: { ...draft.performance, skip_manual_faces: e.target.checked },
+                    })
+                  }
+                />
+                Skip Immich assets with manually curated People/face tags
+              </label>
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <span className="text-slate-300 text-xs">Min ./.temp free disk space (GB):</span>
+                <input
+                  type="number"
+                  min={0.5}
+                  max={100}
+                  step={0.5}
+                  value={draft.performance.min_temp_free_gb ?? 2.0}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      performance: { ...draft.performance, min_temp_free_gb: Number(e.target.value) },
+                    })
+                  }
+                  className="input-field w-20"
+                />
+                <button
+                  type="button"
+                  onClick={() => api.downloadBackup().catch((err) => alert(err.message))}
+                  className="btn-secondary text-xs py-1.5 px-3 ml-auto"
+                >
+                  Download Backup (.zip)
+                </button>
+              </div>
             </div>
           </div>
 

@@ -2,7 +2,7 @@
 
 > **Purpose:** This document is a complete, self-contained engineering specification and rebuild prompt for **ImmichSlim**. If the repository is ever lost, feed this prompt to an AI coding agent to regenerate the entire project, architecture, UI/UX, safety guardrails, scripts, documentation, and test suite from scratch.
 >
-> *Maintained automatically as the project evolves. Current version: `1.1.0` (2026-12-23).*
+> *Maintained automatically as the project evolves. Current version: `1.2.0` (2026-12-26).*
 
 ---
 

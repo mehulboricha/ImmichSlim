@@ -9,6 +9,7 @@ import posixpath
 import shutil
 import struct
 import subprocess
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -249,6 +250,7 @@ def _clean_smb_host(host: str) -> str:
 
 
 # Cache last working (auth_protocol, require_signing) per (host, port, username)
+_SMB_AUTH_LOCK = threading.Lock()
 _SMB_AUTH_PREFS: dict[tuple[str, int, str], tuple[str, bool]] = {}
 
 
@@ -258,7 +260,8 @@ class SmbBackend:
     def __init__(self, cfg: ExternalSourceConfig) -> None:
         self.cfg = cfg
         key = (_clean_smb_host(cfg.smb_host).lower(), int(cfg.smb_port or 445), cfg.smb_username or "")
-        pref_proto, pref_signing = _SMB_AUTH_PREFS.get(key, ("negotiate", False))
+        with _SMB_AUTH_LOCK:
+            pref_proto, pref_signing = _SMB_AUTH_PREFS.get(key, ("negotiate", False))
         self._auth_protocol: str = pref_proto
         self._require_signing: bool = pref_signing
 
@@ -315,7 +318,8 @@ class SmbBackend:
         self._auth_protocol = proto
         self._require_signing = signing
         key = (_clean_smb_host(self.cfg.smb_host).lower(), int(self.cfg.smb_port or 445), self.cfg.smb_username or "")
-        _SMB_AUTH_PREFS[key] = (proto, signing)
+        with _SMB_AUTH_LOCK:
+            _SMB_AUTH_PREFS[key] = (proto, signing)
 
     def _with_smb_retry(self, fn: Any, *, fresh: bool = False) -> Any:
         from smbprotocol.exceptions import (
@@ -1251,6 +1255,23 @@ def scan_external_candidates(
                     profile.live_photo.external_max_duration_sec,
                     _probe_mov_duration,
                 )
+                if live_info.get("is_verified_live_photo") and isinstance(backend, VolumeBackend):
+                    try:
+                        paired_name = live_info.get("paired_still", "")
+                        still_entry = folder_map.get(paired_name.lower()) if paired_name else None
+                        if still_entry is not None:
+                            from backend.media_engine import get_exiftool
+
+                            et = get_exiftool()
+                            mov_meta = et.read_metadata(backend._resolve_rel(entry.rel_path))
+                            still_meta = et.read_metadata(backend._resolve_rel(still_entry.rel_path))
+                            mov_cid = next((str(v) for k, v in mov_meta.items() if "contentidentifier" in str(k).lower() and v), "")
+                            still_cid = next((str(v) for k, v in still_meta.items() if "contentidentifier" in str(k).lower() and v), "")
+                            if mov_cid and still_cid and mov_cid == still_cid:
+                                live_info["content_id_match"] = True
+                                live_info["safety_badge"] = f"{live_info['safety_badge']} · ContentID Match"
+                    except Exception:
+                        pass
             except Exception as exc:
                 live_info["safety_warning"] = f"ffprobe failed on paired .mov: {exc}"
 
@@ -1342,6 +1363,7 @@ def scan_external_candidates(
                     "size_bytes": entry.size_bytes,
                     "is_live_photo": True,
                     "live_verified": True,
+                    "content_id_match": bool(live_info.get("content_id_match", False)),
                     "live_photo_paired_still": live_info["paired_still"],
                     "live_photo_duration_sec": live_info["duration_sec"],
                     "safety_badge": live_info["safety_badge"],

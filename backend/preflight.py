@@ -71,10 +71,22 @@ def check_preflight(temp_dir: Path) -> dict[str, Any]:
     _, ffmpeg_ver = _run_quick([ffmpeg_path, "-version"]) if ffmpeg_path else (False, "missing")
     _, exif_ver = _run_quick([exiftool_path, "-ver"]) if exiftool_path else (False, "missing")
 
+    exif_ok = bool(exiftool_path)
+    exif_detail = f"v{exif_ver}" if exiftool_path else "not found"
+    exif_warning = False
+    if exiftool_path and exif_ver:
+        try:
+            parts = tuple(int(p) for p in exif_ver.strip().split(".")[:2])
+            if parts < (13, 69):
+                exif_warning = True
+                exif_detail = f"v{exif_ver} (< 13.69 security CVE — run: brew upgrade exiftool)"
+        except ValueError:
+            pass
+
     checks = [
         {"name": "ffmpeg", "ok": bool(ffmpeg_path), "detail": ffmpeg_ver or "not found", "required": True},
         {"name": "ffprobe", "ok": bool(ffprobe_path), "detail": ffprobe_path or "not found", "required": True},
-        {"name": "exiftool", "ok": bool(exiftool_path), "detail": f"v{exif_ver}" if exiftool_path else "not found", "required": True},
+        {"name": "exiftool", "ok": exif_ok, "warning": exif_warning, "detail": exif_detail, "required": True},
         {"name": "hevc_videotoolbox", "ok": has_hevc_vt, "detail": "Apple Hardware HEVC" if has_hevc_vt else "Unavailable (will use libx265)", "required": False},
         {"name": "h264_videotoolbox", "ok": has_h264_vt, "detail": "Apple Hardware H.264" if has_h264_vt else "Unavailable (will use libx264)", "required": False},
         {"name": "sips", "ok": bool(sips_path), "detail": sips_path or "macOS only (Pillow/pillow-heif fallback)", "required": False},

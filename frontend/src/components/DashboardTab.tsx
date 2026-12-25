@@ -210,19 +210,24 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({ stats, preflight, on
                 key={c.name}
                 title={c.detail}
                 className={`px-2.5 py-2 rounded-xl border text-xs flex items-center gap-2 ${
-                  c.ok
+                  c.warning
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                    : c.ok
                     ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
                     : c.required
                     ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
                     : 'bg-slate-800/60 border-slate-700/70 text-slate-400'
                 }`}
               >
-                {c.ok ? (
+                {c.ok && !c.warning ? (
                   <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                 ) : (
                   <XCircle className="w-3.5 h-3.5 shrink-0" />
                 )}
-                <span className="truncate font-medium">{c.name}</span>
+                <span className="truncate font-medium">
+                  {c.name}
+                  {c.warning ? ` (${c.detail})` : ''}
+                </span>
               </div>
             ))}
           </div>

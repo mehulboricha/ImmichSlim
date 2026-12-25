@@ -256,6 +256,9 @@ class ScanManager:
             try:
                 client = ImmichClient(u.server_url, u.api_key)
                 raw_assets = await client.search_internal_assets()
+                locked_cnt = getattr(client, "last_locked_skipped_count", 0)
+                if locked_cnt > 0:
+                    state.extra["locked_skipped_count"] = int(state.extra.get("locked_skipped_count", 0)) + locked_cnt
                 cands = classify_internal_candidates(
                     raw_assets, u, age_days, prof, media_filter=media_filter
                 )
@@ -287,7 +290,9 @@ class ScanManager:
             if state.skipped_history_count > 0
             else ""
         )
-        state.message = f"Completed: {state.count} eligible assets across {len(targets)} user(s){hidden_note}"
+        locked_total = int(state.extra.get("locked_skipped_count", 0))
+        locked_note = f" ({locked_total} Locked Folder skipped)" if locked_total > 0 else ""
+        state.message = f"Completed: {state.count} eligible assets across {len(targets)} user(s){hidden_note}{locked_note}"
         if emit_progress:
             await self._emit()
         return state

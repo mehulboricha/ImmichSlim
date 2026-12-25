@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -28,6 +28,28 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
   loadThreshold,
 }) => {
   const [logsExpanded, setLogsExpanded] = useState(false);
+  const [interruptedJobs, setInterruptedJobs] = useState<any[]>([]);
+  const [resumingId, setResumingId] = useState('');
+
+  useEffect(() => {
+    if (pipeline.running) {
+      setInterruptedJobs([]);
+      return;
+    }
+    api.getInterruptedJobs().then(setInterruptedJobs).catch(() => {});
+  }, [pipeline.running]);
+
+  const handleResumeJob = async (jobId: string) => {
+    setResumingId(jobId);
+    try {
+      await api.resumeInterruptedJob(jobId);
+      setInterruptedJobs((prev) => prev.filter((j) => j.id !== jobId));
+    } catch (err: any) {
+      alert(err?.message || 'Failed to resume interrupted job');
+    } finally {
+      setResumingId('');
+    }
+  };
   const [outcomeFilter, setOutcomeFilter] = useState<'all' | 'success' | 'skipped' | 'failed'>('all');
 
   const pctTotal =
@@ -108,6 +130,22 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
         </div>
       </div>
 
+      {!pipeline.running && interruptedJobs.length > 0 && (
+        <div className="glass-card p-4 border-amber-500/35 bg-amber-500/5 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-amber-200">
+            <span className="font-semibold">Interrupted Batch Detected:</span>{' '}
+            {interruptedJobs[0].source_name} ({interruptedJobs[0].processed_items}/{interruptedJobs[0].total_items} processed)
+          </div>
+          <button
+            onClick={() => handleResumeJob(interruptedJobs[0].id)}
+            disabled={resumingId === interruptedJobs[0].id}
+            className="btn-primary text-xs py-1.5 px-3"
+          >
+            {resumingId === interruptedJobs[0].id ? 'Resuming...' : 'Resume Interrupted Batch'}
+          </button>
+        </div>
+      )}
+
       {/* Overall Batch Progress Card */}
       <div className="glass-card p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -184,13 +222,24 @@ export const ProcessingStudioTab: React.FC<ProcessingStudioTabProps> = ({
               {pipeline.workers.length > 0 ? 'Worker Status' : 'Parallel Workers'}
             </h3>
             {!pipeline.running && pipeline.report && pipeline.report.job_id && (
-              <span className="text-xs text-emerald-300 font-semibold">
-                {pipeline.report.dry_run
-                  ? `Est. Reclaim: ${formatBytes(pipeline.report.estimated_saved_bytes || 0)} · Est. Runtime: ~${
-                      pipeline.report.estimated_runtime_minutes ?? 0
-                    } min`
-                  : `Space Saved: ${formatBytes(pipeline.report.estimated_saved_bytes || pipeline.bytes_saved || 0)}`}
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-emerald-300 font-semibold">
+                  {pipeline.report.dry_run
+                    ? `Est. Reclaim: ${formatBytes(pipeline.report.estimated_saved_bytes || 0)} · Est. Runtime: ~${
+                        pipeline.report.estimated_runtime_minutes ?? 0
+                      } min`
+                    : `Space Saved: ${formatBytes(pipeline.report.estimated_saved_bytes || pipeline.bytes_saved || 0)}`}
+                </span>
+                {(pipeline.report.safe_iphone_cutoffs || []).map((c: any) => (
+                  <span
+                    key={c.user}
+                    className="px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-[11px] text-indigo-200"
+                    title="Stripped Live Photos do not require phone deletion."
+                  >
+                    Safe to free on iPhone ({c.user}): &lt;= {c.cutoff_date}
+                  </span>
+                ))}
+              </div>
             )}
           </div>
 

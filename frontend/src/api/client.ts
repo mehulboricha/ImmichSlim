@@ -115,7 +115,7 @@ export const api = {
   }) => request<any>('/api/external/scan/start', { method: 'POST', body: JSON.stringify(payload) }),
   startDuplicateScan: (payload: {
     source_keys: string[];
-    match_mode: 'metadata' | 'exact' | 'smart';
+    match_mode: 'metadata' | 'exact' | 'smart' | 'immich_ml';
     match_same_name_size?: boolean;
     match_optimized_suffix?: boolean;
     match_diff_extension?: boolean;
@@ -256,6 +256,37 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  runBenchmark: (payload: {
+    mode: 'internal' | 'external';
+    item_id: string;
+    filename: string;
+    user_id?: string;
+    source_id?: string;
+    profile_ids?: string[];
+  }) =>
+    request<any>('/api/inspector/benchmark', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getInterruptedJobs: () => request<any[]>('/api/jobs/interrupted'),
+  resumeInterruptedJob: (jobId: string) =>
+    request<{ ok: boolean; job_id: string; resumed_from: string }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/resume`,
+      { method: 'POST' }
+    ),
+  downloadBackup: async () => {
+    const res = await fetch('/api/system/backup', { method: 'POST', credentials: 'include' });
+    if (!res.ok) throw new Error(`Backup failed (${res.status})`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'immichslim_backup.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
 };
 
 export function formatBytes(bytes: number): string {

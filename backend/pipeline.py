@@ -31,8 +31,10 @@ from backend.load_guard import LoadGuard, LoadReading, get_local_host_load
 from backend.media_engine import (
     convert_photo,
     convert_video,
+    detect_hdr_gain_map_photo,
     get_exiftool,
     probe_media,
+    should_skip_bitrate_pre_download,
     should_skip_video_smart,
     summarize_metadata,
     verify_converted_media,
@@ -289,6 +291,7 @@ class PipelineManager:
         data["temp"] = self.temp_mgr.get_stats()
         data["load"] = self.load_guard.latest.to_dict()
         data["mac_load"] = get_local_host_load()
+        data["memory_pressure"] = self.power_guard.get_memory_pressure()
         data["instance_loads"] = list(self.load_guard.instance_readings.values())
         await self._broadcast("state", data)
 
@@ -380,6 +383,24 @@ class PipelineManager:
             dry_run=dry_run,
             total_items=len(items),
         )
+        try:
+            self.db.update_job(
+                job_id,
+                pending_items_json=json.dumps(
+                    {
+                        "mode": mode,
+                        "source_name": source_name or mode,
+                        "profile_id": "__instance__" if use_instance_profiles else profile.id,
+                        "dry_run": dry_run,
+                        "strip_live_only": strip_live_only,
+                        "trigger_external_scan": trigger_external_scan,
+                        "use_instance_profiles": use_instance_profiles,
+                        "items": items,
+                    }
+                ),
+            )
+        except Exception:
+            pass
         self.state = PipelineState(
             running=True,
             job_id=job_id,
@@ -409,6 +430,34 @@ class PipelineManager:
         )
         return job_id
 
+    async def resume_interrupted_job(self, cfg: RootConfig, job_id: str) -> str:
+        """Resume a previously interrupted batch job, skipping already-completed items."""
+        job = self.db.get_job(job_id)
+        if not job:
+            raise ValueError(f"Job '{job_id}' not found")
+        if job.get("status") != "interrupted":
+            raise ValueError(f"Job '{job_id}' is not in interrupted state (status={job.get('status')})")
+        raw_pending = job.get("pending_items_json") or "[]"
+        payload = json.loads(raw_pending)
+        if not isinstance(payload, dict) or not payload.get("items"):
+            raise ValueError(f"Job '{job_id}' has no saved pending items to resume")
+        mode = str(payload.get("mode") or job["mode"])
+        use_inst = bool(payload.get("use_instance_profiles", False))
+        prof_id = str(payload.get("profile_id") or job.get("profile_id") or "immichslim_default")
+        prof = cfg.get_profile("immichslim_default" if prof_id == "__instance__" else prof_id)
+        self.db.update_job(job_id, status="resumed")
+        return await self.start_batch(
+            cfg=cfg,
+            mode=mode,
+            items=list(payload["items"]),
+            profile=prof,
+            dry_run=bool(payload.get("dry_run", False)),
+            strip_live_only=bool(payload.get("strip_live_only", False)),
+            trigger_external_scan=bool(payload.get("trigger_external_scan", True)),
+            source_name=f"Resume {job_id}",
+            use_instance_profiles=use_inst,
+        )
+
     async def _run_batch(
         self,
         cfg: RootConfig,
@@ -423,6 +472,7 @@ class PipelineManager:
     ) -> None:
         photo_sem = asyncio.Semaphore(cfg.performance.photo_workers)
         video_sem = asyncio.Semaphore(cfg.performance.video_workers)
+        video_mem_lock = asyncio.Lock()
         users_by_id = {u.id: (inst, u) for inst, u in cfg.iter_immich_users(include_disabled=True)}
         ext_by_id = {e.id: e for e in cfg.external_sources}
         touched_ext_sources: set[str] = set()
@@ -479,10 +529,33 @@ class PipelineManager:
             )
             self.state.workers[wid] = worker
 
-            sem = video_sem if (item.get("media_type") == "video" and not item.get("eligible_live_strip")) else photo_sem
+            is_video_work = item.get("media_type") == "video" and not item.get("eligible_live_strip")
+            sem = video_sem if is_video_work else photo_sem
             async with sem:
                 if not await self._wait_if_paused(worker):
                     return
+
+                # macOS memory pressure guard for video encodes
+                mem_pressure = self.power_guard.get_memory_pressure() if (is_video_work and not dry_run) else "normal"
+                while mem_pressure == "critical" and not self._stop_event.is_set():
+                    worker.status = "paused_user"
+                    worker.stage = "Paused — High Memory Pressure"
+                    await self.emit_state()
+                    await asyncio.sleep(5)
+                    mem_pressure = self.power_guard.get_memory_pressure()
+
+                # ./.temp free disk space pre-flight guard
+                while not dry_run and not self._stop_event.is_set():
+                    ok_disk, free_b, req_b = self.temp_mgr.has_sufficient_disk_space(
+                        int(item.get("size_bytes") or 0),
+                        cfg.performance.min_temp_free_gb,
+                    )
+                    if ok_disk:
+                        break
+                    worker.status = "paused_user"
+                    worker.stage = f"Paused — Low Local Disk Space ({_fmt_bytes_human(free_b)} free < {_fmt_bytes_human(req_b)})"
+                    await self.emit_state()
+                    await asyncio.sleep(10)
 
                 # Optional macOS low-battery safety pause
                 while not dry_run:
@@ -495,6 +568,12 @@ class PipelineManager:
                     worker.stage = f"Paused — Low Battery ({bat_info.get('percent')}%)"
                     await self.emit_state()
                     await asyncio.sleep(15)
+
+                worker.status = "working"
+                acquired_mem_lock = False
+                if is_video_work and mem_pressure == "warn":
+                    await video_mem_lock.acquire()
+                    acquired_mem_lock = True
 
                 eff_profile = cfg.resolve_item_profile(
                     mode, item, profile, use_instance_profiles=use_instance_profiles
@@ -632,6 +711,8 @@ class PipelineManager:
                         }
                     )
                 finally:
+                    if acquired_mem_lock:
+                        video_mem_lock.release()
                     worker.status = "done"
                     if worker.outcome == "success":
                         worker.stage = "Completed"
@@ -720,9 +801,11 @@ class PipelineManager:
         asset_id: str,
         dst_local: Path,
         item: dict[str, Any],
+        *,
+        profile_id: str = "",
+        duration_ms: int | float | None = None,
     ) -> str:
-        """Upload replacement asset, verify remotely, and transfer all Immich metadata (albums, tags, UI edits, stacks)."""
-        albums = await client.get_asset_albums(asset_id)
+        """Upload replacement asset, verify remotely, and transfer all Immich metadata (albums, shared links, tags, UI edits, stacks)."""
         full_orig = await client.get_asset(asset_id)
         orig_exif = full_orig.get("exifInfo") or {}
         uploaded = await client.upload_asset(
@@ -730,6 +813,8 @@ class PipelineManager:
             file_created_at=item.get("file_created_at") or datetime.now(timezone.utc).isoformat(),
             file_modified_at=item.get("file_modified_at") or datetime.now(timezone.utc).isoformat(),
             is_favorite=bool(full_orig.get("isFavorite", item.get("is_favorite"))),
+            duration_ms=duration_ms,
+            profile_id=profile_id,
         )
         new_id = uploaded.get("id", "")
         if not new_id or new_id == asset_id:
@@ -740,9 +825,24 @@ class PipelineManager:
         if remote_new.get("id") != new_id or remote_new.get("isTrashed"):
             raise RuntimeError(f"Uploaded replacement {new_id} failed remote verification — original preserved")
 
-        for alb in albums:
-            if alb.get("id"):
-                await client.add_asset_to_album(alb["id"], new_id)
+        # Immich v4 atomic copy (preserves albums, favorite, sharedLinks, sidecar, stack) with v2/v3 fallback
+        copied_atomically = False
+        if hasattr(client, "copy_asset_metadata"):
+            copied_atomically = await client.copy_asset_metadata(
+                asset_id,
+                new_id,
+                albums=True,
+                favorite=True,
+                shared_links=True,
+                sidecar=True,
+                stack=True,
+            )
+        if not copied_atomically:
+            albums = await client.get_asset_albums(asset_id)
+            for alb in albums:
+                if alb.get("id"):
+                    await client.add_asset_to_album(alb["id"], new_id)
+
         tag_ids = [t["id"] for t in (full_orig.get("tags") or []) if t.get("id")]
         if tag_ids:
             await client.assign_tags([new_id], tag_ids)
@@ -750,7 +850,7 @@ class PipelineManager:
         upd: dict[str, Any] = {}
         if orig_exif.get("description") or item.get("description"):
             upd["description"] = orig_exif.get("description") or item["description"]
-        if full_orig.get("isArchived") or item.get("is_archived"):
+        if full_orig.get("isArchived") or full_orig.get("visibility") == "archive" or item.get("is_archived"):
             upd["visibility"] = "archive"
         if orig_exif.get("rating") is not None or item.get("rating") is not None:
             upd["rating"] = orig_exif.get("rating") if orig_exif.get("rating") is not None else item["rating"]
@@ -762,14 +862,22 @@ class PipelineManager:
         if upd:
             await client.update_asset(new_id, upd)
 
-        stack_id = (full_orig.get("stack") or {}).get("id") or full_orig.get("stackId") or item.get("stack_id")
-        if stack_id:
-            try:
-                stack_data = await client.get_stack(stack_id)
-                stack_assets = [a["id"] for a in stack_data.get("assets", []) if a.get("id") and a.get("id") != asset_id]
-                await client.create_stack([new_id, *stack_assets])
-            except Exception:
-                pass
+        if hasattr(client, "is_v4") and await client.is_v4() and hasattr(client, "set_asset_metadata"):
+            await client.set_asset_metadata(
+                new_id,
+                "immichslim",
+                {"optimized": True, "version": "1.2.0", "profile": profile_id or "default"},
+            )
+
+        if not copied_atomically:
+            stack_id = (full_orig.get("stack") or {}).get("id") or full_orig.get("stackId") or item.get("stack_id")
+            if stack_id:
+                try:
+                    stack_data = await client.get_stack(stack_id)
+                    stack_assets = [a["id"] for a in stack_data.get("assets", []) if a.get("id") and a.get("id") != asset_id]
+                    await client.create_stack([new_id, *stack_assets])
+                except Exception:
+                    pass
         return new_id
 
     async def _process_internal_item(
@@ -852,7 +960,13 @@ class PipelineManager:
                         await self.load_guard.wait_if_overloaded(
                             active_lg, self._stop_event, load_cb, immich_queue_fn=immich_queue_fn
                         )
-                        new_id = await self._upload_and_transfer_immich_asset(client, asset_id, dst_local, item)
+                        new_id = await self._upload_and_transfer_immich_asset(
+                            client,
+                            asset_id,
+                            dst_local,
+                            item,
+                            profile_id=profile.id,
+                        )
                         await client.trash_assets([asset_id])
                         self.state.processed += 1
                         self.state.succeeded += 1
@@ -998,6 +1112,125 @@ class PipelineManager:
             await self.log("info", f"[DRY-RUN] Would convert {filename} -> {out_name}")
             return
 
+        if not dry_run:
+            if cfg.performance.skip_edited_assets and hasattr(client, "get_asset_edits"):
+                edits = await client.get_asset_edits(asset_id)
+                if edits:
+                    reason = "Skipped (asset has non-destructive edits in Immich)"
+                    self.state.processed += 1
+                    self.state.skipped += 1
+                    self._mark_worker_outcome(
+                        worker,
+                        status="skipped",
+                        filename=filename,
+                        action_type=f"{media_type}_convert",
+                        original_path=filename,
+                        original_size=int(item.get("size_bytes", 0)),
+                        reason=reason,
+                        user_or_share=user.name,
+                    )
+                    self.db.record_asset(
+                        {
+                            "job_id": job_id,
+                            "mode": "internal",
+                            "action_type": f"{media_type}_convert",
+                            "user_or_share": user.name,
+                            "profile_id": profile.id,
+                            "settings_sig": compute_action_settings_signature(
+                                f"{media_type}_convert", profile, cfg.performance.min_savings_percent
+                            ),
+                            "original_id": asset_id,
+                            "original_path": filename,
+                            "original_size": int(item.get("size_bytes", 0)),
+                            "status": "skipped",
+                            "dry_run": False,
+                            "error_log": reason,
+                        }
+                    )
+                    await self.log("info", f"{reason}: {filename}")
+                    return
+
+            if cfg.performance.skip_manual_faces and hasattr(client, "get_asset_faces"):
+                faces = await client.get_asset_faces(asset_id)
+                if any(str(f.get("sourceType") or "").lower() == "manual" for f in faces):
+                    reason = "Skipped (asset has manual People/face tags)"
+                    self.state.processed += 1
+                    self.state.skipped += 1
+                    self._mark_worker_outcome(
+                        worker,
+                        status="skipped",
+                        filename=filename,
+                        action_type=f"{media_type}_convert",
+                        original_path=filename,
+                        original_size=int(item.get("size_bytes", 0)),
+                        reason=reason,
+                        user_or_share=user.name,
+                    )
+                    self.db.record_asset(
+                        {
+                            "job_id": job_id,
+                            "mode": "internal",
+                            "action_type": f"{media_type}_convert",
+                            "user_or_share": user.name,
+                            "profile_id": profile.id,
+                            "settings_sig": compute_action_settings_signature(
+                                f"{media_type}_convert", profile, cfg.performance.min_savings_percent
+                            ),
+                            "original_id": asset_id,
+                            "original_path": filename,
+                            "original_size": int(item.get("size_bytes", 0)),
+                            "status": "skipped",
+                            "dry_run": False,
+                            "error_log": reason,
+                        }
+                    )
+                    await self.log("info", f"{reason}: {filename}")
+                    return
+
+            if media_type == "video":
+                pre_skip = should_skip_bitrate_pre_download(
+                    str(item.get("codec") or ""),
+                    int(item.get("width") or 0),
+                    int(item.get("height") or 0),
+                    int(item.get("size_bytes") or 0),
+                    float(item.get("duration") or 0.0),
+                    float(item.get("fps") or 0.0),
+                    profile.video,
+                )
+                if pre_skip:
+                    self.state.processed += 1
+                    self.state.skipped += 1
+                    self._mark_worker_outcome(
+                        worker,
+                        status="skipped",
+                        filename=filename,
+                        action_type="video_convert",
+                        original_path=filename,
+                        original_size=int(item.get("size_bytes", 0)),
+                        reason=pre_skip,
+                        user_or_share=user.name,
+                    )
+                    self.db.record_asset(
+                        {
+                            "job_id": job_id,
+                            "mode": "internal",
+                            "action_type": "video_convert",
+                            "user_or_share": user.name,
+                            "profile_id": profile.id,
+                            "settings_sig": compute_action_settings_signature(
+                                "video_convert", profile, cfg.performance.min_savings_percent
+                            ),
+                            "original_id": asset_id,
+                            "original_path": filename,
+                            "original_size": int(item.get("size_bytes", 0)),
+                            "status": "skipped",
+                            "dry_run": False,
+                            "error_log": pre_skip,
+                        }
+                    )
+                    await self.log("info", f"{pre_skip}: {filename}")
+                    return
+
         loop = asyncio.get_running_loop()
         with self.temp_mgr.asset_scope(f"int_{asset_id}_{uuid.uuid4().hex[:6]}") as work_dir:
             src_local = work_dir / filename
@@ -1011,6 +1244,42 @@ class PipelineManager:
             worker.stage = "Probe"
             worker.progress_pct = 35.0
             await self.emit_state()
+            if media_type == "photo" and profile.photo.skip_hdr_gain_map_photos:
+                has_gm = await loop.run_in_executor(None, detect_hdr_gain_map_photo, src_local)
+                if has_gm:
+                    reason = "Skipped (photo contains HDR gain map)"
+                    self.state.processed += 1
+                    self.state.skipped += 1
+                    self._mark_worker_outcome(
+                        worker,
+                        status="skipped",
+                        filename=filename,
+                        action_type="photo_convert",
+                        original_path=filename,
+                        original_size=orig_size,
+                        reason=reason,
+                        user_or_share=user.name,
+                    )
+                    self.db.record_asset(
+                        {
+                            "job_id": job_id,
+                            "mode": "internal",
+                            "action_type": "photo_convert",
+                            "user_or_share": user.name,
+                            "profile_id": profile.id,
+                            "settings_sig": compute_action_settings_signature(
+                                "photo_convert", profile, cfg.performance.min_savings_percent
+                            ),
+                            "original_id": asset_id,
+                            "original_path": filename,
+                            "original_size": orig_size,
+                            "status": "skipped",
+                            "dry_run": False,
+                            "error_log": reason,
+                        }
+                    )
+                    await self.log("info", f"{reason}: {filename}")
+                    return
             orig_probe = await loop.run_in_executor(None, probe_media, src_local)
             if media_type == "video":
                 smart_skip = should_skip_video_smart(orig_probe, profile.video)
@@ -1146,7 +1415,14 @@ class PipelineManager:
             worker.stage = "Upload/Write"
             worker.progress_pct = 92.0
             await self.emit_state()
-            new_id = await self._upload_and_transfer_immich_asset(client, asset_id, dst_local, item)
+            new_id = await self._upload_and_transfer_immich_asset(
+                client,
+                asset_id,
+                dst_local,
+                item,
+                profile_id=profile.id,
+                duration_ms=int(round(orig_probe.duration_sec * 1000)) if media_type == "video" and orig_probe.duration_sec > 0 else None,
+            )
 
             worker.stage = "Safe Trash"
             worker.progress_pct = 97.0

@@ -2,6 +2,22 @@
 
 All notable changes to **ImmichSlim** are documented in this file.
 
+## [1.2.0] - 2026-12-26
+
+### Added & Upgraded (Immich v4 Compatibility, Safety, Performance & UX)
+- **Immich v4 Full Compatibility (`backend/immich_client.py`, `backend/pipeline.py`, `backend/preflight.py`):**
+  - Auto-detects & caches server version via `GET /api/server/about` (`is_v4()`).
+  - Omits removed `deviceId`/`deviceAssetId` on v4 `POST /api/assets`, passes numeric ms `duration` & native `metadata` (`immichslim` JSON key), and checks `metadata.immichslim.optimized` (with legacy `deviceId == "ImmichSlim"` fallback).
+  - Migrates asset updates to `PATCH /api/assets/{id}` (with `404`/`405` -> `PUT` fallback), adopts atomic `PUT /api/assets/copy` (preserving Shared Links, Albums, Favorites, Sidecars, and Stacks, with per-endpoint fallback), migrates `LoadGuard` queue polling to `GET /api/queues` (with `GET /api/jobs` fallback), upgrades `POST /api/search/metadata` to keyset `cursor` pagination (with `page` fallback), parses `ValidationIssueDto` errors, and adds `exiftool >= 13.69` security CVE warning in Pre-Flight (`DashboardTab.tsx`).
+- **Critical Media & Data-Safety Fixes (`backend/media_engine.py`, `backend/config.py`, `backend/immich_client.py`, `backend/scan_manager.py`):**
+  - Passes `-api LargeFileSupport=1` (+ `-api QuickTimeUTC=1` on copy) in `ExifToolRunner` for >2–4 GB videos; clears source rotation tags (`-Rotation= -QuickTime:Rotation= -Orientation=`) when FFmpeg bakes Display Matrix rotation into upright pixels; verifies display orientation in `verify_converted_media`.
+  - Hard-skips `visibility == "locked"` Locked Folder assets and reports `locked_skipped_count` in scan summaries.
+  - Adds `skip_edited_assets` (`GET /api/assets/{id}/edits`), `skip_manual_faces` (`GET /api/faces?id={assetId}`), `skip_high_fps_slowmo` (`>= 65.0` fps), VFR `-fps_mode passthrough`/`cfr` + `aresample=async=1000:first_pts=0`, and `skip_hdr_gain_map_photos` (`detect_hdr_gain_map_photo`).
+- **Performance, Storage & Apple Silicon Stability (`backend/database.py`, `backend/external_source.py`, `backend/temp_manager.py`, `backend/power_guard.py`, `backend/pipeline.py`):**
+  - Pre-download bitrate/codec smart skip (`should_skip_bitrate_pre_download`), extended `external_probe_cache` schema, Apple `ContentIdentifier` 3rd External Live Photo check (`ContentID Match`), thread-safe `_SMB_AUTH_LOCK`, VideoToolbox 85% soft `-maxrate` ceiling, `./.temp/` free-disk guard (`min_temp_free_gb`), macOS `PowerGuard.get_memory_pressure()` throttling (`2 -> 1` on `warn`, pause on `critical`), 7-day `load_samples` auto-pruning, and `POST /api/system/backup` (`VACUUM INTO` hot `.zip` backup).
+- **UX, Security & Duplicate Finder (`backend/auth.py`, `backend/main.py`, `backend/duplicates.py`, `frontend/`):**
+  - Per-IP/per-username `LoginRateLimiter`, `SameSite=Lax` + auto `Secure` cookie + `Origin`/`Referer` CSRF check, WebSocket exponential-backoff reconnect, `Immich Native ML (Server-Side)` duplicate mode (`GET /api/duplicates`), **10s Quick Profile Benchmark** (`POST /api/inspector/benchmark`), crash-safe interrupted-job recovery (`GET /api/jobs/interrupted`, `POST /api/jobs/{job_id}/resume`), and **Safe to Free on iPhone** cutoff callouts in `ProcessingStudioTab.tsx`.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added

@@ -108,6 +108,24 @@ class TempManager:
         finally:
             self.cleanup_asset_dir(work_dir)
 
+    def get_free_bytes(self) -> int:
+        """Return free disk bytes available on the ./.temp filesystem."""
+        self.ensure_dir()
+        try:
+            return int(shutil.disk_usage(self.temp_dir).free)
+        except OSError:
+            return 0
+
+    def has_sufficient_disk_space(
+        self,
+        orig_size_bytes: int = 0,
+        min_free_gb: float = 2.0,
+    ) -> tuple[bool, int, int]:
+        """Check if ./.temp has at least max(orig_size * 2.5, min_free_gb * 1GB) free."""
+        free = self.get_free_bytes()
+        required = max(int(orig_size_bytes * 2.5), int(min_free_gb * (1024**3)))
+        return free >= required, free, required
+
     def get_stats(self) -> dict[str, Any]:
         """Return live disk usage metrics for ./.temp."""
         self.ensure_dir()
@@ -129,4 +147,5 @@ class TempManager:
             "human_size": _format_bytes(total_bytes),
             "file_count": file_count,
             "dir_count": dir_count,
+            "free_bytes": self.get_free_bytes(),
         }

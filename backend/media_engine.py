@@ -42,6 +42,10 @@ class MediaProbe:
     is_hdr: bool = False
     hdr_format: str = "SDR"
     has_dolby_vision: bool = False
+    rotation: int = 0
+    display_width: int = 0
+    display_height: int = 0
+    bitrate_bps: int = 0
     audio_codec: str = ""
     audio_channels: int = 0
     raw_streams: list[dict[str, Any]] = field(default_factory=list)
@@ -52,6 +56,10 @@ class MediaProbe:
             "duration_sec": round(self.duration_sec, 3),
             "width": self.width,
             "height": self.height,
+            "display_width": self.display_width or self.width,
+            "display_height": self.display_height or self.height,
+            "rotation": self.rotation,
+            "bitrate_bps": self.bitrate_bps,
             "fps": round(self.fps, 2),
             "codec": self.codec_name,
             "pix_fmt": self.pix_fmt,
@@ -167,9 +175,34 @@ def probe_media(path: Path) -> MediaProbe:
     space = str((video_stream or {}).get("color_space") or "")
     bits_raw = str((video_stream or {}).get("bits_per_raw_sample") or "")
 
-    # Respect rotation side-data/tags so portrait videos report logical width/height accurately if needed
+    # Respect rotation side-data/tags so portrait videos report logical display width/height accurately
     side_data = (video_stream or {}).get("side_data_list") or []
     has_dovi = any("dovi" in str(sd.get("side_data_type", "")).lower() or "dolby" in str(sd.get("side_data_type", "")).lower() for sd in side_data)
+    rot_val: Any = None
+    for sd in side_data:
+        if sd.get("rotation") is not None:
+            rot_val = sd.get("rotation")
+            break
+    if rot_val is None:
+        rot_val = ((video_stream or {}).get("tags") or {}).get("rotate")
+    rotation = 0
+    if rot_val is not None:
+        try:
+            rotation = abs(int(round(float(rot_val)))) % 360
+        except (TypeError, ValueError):
+            rotation = 0
+    if rotation in (90, 270):
+        display_width, display_height = height, width
+    else:
+        display_width, display_height = width, height
+
+    raw_bitrate = fmt.get("bit_rate") or (video_stream or {}).get("bit_rate")
+    try:
+        bitrate_bps = int(raw_bitrate) if raw_bitrate else 0
+    except (TypeError, ValueError):
+        bitrate_bps = 0
+    if bitrate_bps <= 0 and duration > 0 and size_bytes > 0:
+        bitrate_bps = int((size_bytes * 8.0) / duration)
 
     bit_depth = 10 if (bits_raw == "10" or "10le" in pix_fmt or "p010" in pix_fmt) else 8
     is_hdr = bool(
@@ -205,6 +238,10 @@ def probe_media(path: Path) -> MediaProbe:
         is_hdr=is_hdr,
         hdr_format=hdr_format,
         has_dolby_vision=has_dovi,
+        rotation=rotation,
+        display_width=display_width,
+        display_height=display_height,
+        bitrate_bps=bitrate_bps,
         audio_codec=str((audio_stream or {}).get("codec_name") or ""),
         audio_channels=int((audio_stream or {}).get("channels") or 0),
         raw_streams=streams,
@@ -308,7 +345,7 @@ class ExifToolRunner:
 
     def read_metadata(self, path: Path) -> dict[str, Any]:
         """Extract key EXIF/QuickTime/GPS/Color metadata as a clean flat-friendly dict."""
-        raw = self.execute(["-j", "-G1", "-n", "-s", str(path)])
+        raw = self.execute(["-api", "LargeFileSupport=1", "-j", "-G1", "-n", "-s", str(path)])
         try:
             items = json.loads(raw)
             return items[0] if items else {}
@@ -320,9 +357,14 @@ class ExifToolRunner:
         original: Path,
         converted: Path,
         reset_orientation: bool = False,
+        clear_video_rotation: bool = False,
     ) -> None:
         """Copy all EXIF/IPTC/XMP/ICC/QuickTime/Keys/UserData tags + timezone offsets + GPS + mtime."""
         args = [
+            "-api",
+            "LargeFileSupport=1",
+            "-api",
+            "QuickTimeUTC=1",
             "-TagsFromFile",
             str(original),
             "-All:All",
@@ -345,9 +387,11 @@ class ExifToolRunner:
             "-GPSLongitude",
             "-Make",
             "-Model",
-            "-overwrite_original",
-            str(converted),
         ]
+        if clear_video_rotation:
+            # FFmpeg bakes Display Matrix rotation into upright pixels; clear source rotation tags to prevent double-rotation
+            args.extend(["-Rotation=", "-QuickTime:Rotation=", "-Orientation="])
+        args.extend(["-overwrite_original", str(converted)])
         out = self.execute(args)
         out_lower = out.lower()
         has_error = "weren't updated due to errors" in out_lower or (
@@ -363,6 +407,20 @@ class ExifToolRunner:
             shutil.copystat(original, converted)
         except OSError:
             pass
+
+
+def detect_hdr_gain_map_photo(path: Path, exiftool: ExifToolRunner | None = None) -> bool:
+    """Detect Apple HDRGainMap / ISO 21496-1 / MPF Ultra HDR gain-map photos."""
+    et = exiftool or get_exiftool()
+    try:
+        meta = et.read_metadata(path)
+    except Exception:
+        return False
+    for k in meta.keys():
+        kl = str(k).lower()
+        if "hdrgainmap" in kl or "gainmap" in kl or kl.endswith(":mpimage2") or "mpf:" in kl:
+            return True
+    return False
 
 
 _EXIFTOOL_SINGLETON = ExifToolRunner()
@@ -571,6 +629,17 @@ def verify_converted_media(
         np = probe_media(converted_path)
         if np.width <= 0 or np.height <= 0 or not np.codec_name:
             return VerificationResult(ok=False, reason="Converted video has invalid or missing video stream", checks=checks)
+        op_w = op.display_width or op.width
+        op_h = op.display_height or op.height
+        np_w = np.display_width or np.width
+        np_h = np.display_height or np.height
+        if op_w > 0 and op_h > 0 and op_w != op_h and np_w > 0 and np_h > 0 and np_w != np_h:
+            if (op_w > op_h) != (np_w > np_h):
+                return VerificationResult(
+                    ok=False,
+                    reason=f"Video orientation mismatch: {op_w}x{op_h} vs {np_w}x{np_h}",
+                    checks=checks,
+                )
         if op.duration_sec > 0:
             dur_diff = abs(op.duration_sec - np.duration_sec)
             tolerance = max(1.5, op.duration_sec * 0.02)
@@ -732,16 +801,19 @@ def build_video_ffmpeg_command(
     # Build video filters (scaling + optional FPS cap + optional HDR->SDR tonemap)
     vfilters: list[str] = []
     max_h = get_video_max_height(opts)
-    if max_h is not None and probe.width > 0 and probe.height > 0:
-        short_side = min(probe.width, probe.height)
+    disp_w = probe.display_width or probe.width
+    disp_h = probe.display_height or probe.height
+    if max_h is not None and disp_w > 0 and disp_h > 0:
+        short_side = min(disp_w, disp_h)
         if short_side > max_h:
             # Preserve portrait vs landscape aspect ratio cleanly with even dimensions
-            if probe.height > probe.width:
+            if disp_h > disp_w:
                 vfilters.append(f"scale={max_h}:-2:flags=lanczos")
             else:
                 vfilters.append(f"scale=-2:{max_h}:flags=lanczos")
 
-    if opts.max_fps is not None and probe.fps > (opts.max_fps + 0.5):
+    fps_capped = bool(opts.max_fps is not None and probe.fps > (opts.max_fps + 0.5))
+    if fps_capped:
         vfilters.append(f"fps={opts.max_fps}")
 
     preserve_hdr = probe.is_hdr and opts.hdr_mode == "preserve_10bit" and encoder != "h264_videotoolbox" and encoder != "libx264"
@@ -759,6 +831,7 @@ def build_video_ffmpeg_command(
     if vfilters:
         cmd.extend(["-vf", ",".join(vfilters)])
 
+    cmd.extend(["-fps_mode", "cfr" if fps_capped else "passthrough"])
     cmd.extend(["-c:v", encoder])
 
     # Encoder-specific quality, pixel format, and HDR flags
@@ -805,6 +878,10 @@ def build_video_ffmpeg_command(
         max_rate = f"{opts.max_bitrate_mbps}M"
         buf_size = f"{opts.max_bitrate_mbps * 2}M"
         cmd.extend(["-maxrate", max_rate, "-bufsize", buf_size])
+    elif encoder in ("hevc_videotoolbox", "h264_videotoolbox") and probe.bitrate_bps > 0:
+        # Soft 85% ceiling prevents noisy low-light clips from ballooning larger than original
+        soft_cap_bps = max(500_000, int(probe.bitrate_bps * 0.85))
+        cmd.extend(["-maxrate", str(soft_cap_bps), "-bufsize", str(soft_cap_bps * 2)])
 
     # Audio settings
     audio_mode = "aac_192" if force_aac_audio else opts.audio_mode
@@ -816,6 +893,9 @@ def build_video_ffmpeg_command(
     else:
         bitrate_map = {"aac_128": "128k", "aac_192": "192k", "aac_256": "256k"}
         cmd.extend(["-c:a", "aac", "-b:a", bitrate_map.get(audio_mode, "192k")])
+
+    if fps_capped and audio_mode != "copy":
+        cmd.extend(["-af", "aresample=async=1000:first_pts=0"])
 
     if opts.stereo_downmix and audio_mode != "copy":
         cmd.extend(["-ac", "2"])
@@ -892,7 +972,7 @@ def convert_video(
     if on_progress:
         on_progress(100.0, avg_fps)
 
-    et.copy_metadata(src_path, dst_path, reset_orientation=False)
+    et.copy_metadata(src_path, dst_path, reset_orientation=False, clear_video_rotation=True)
     return {
         "encoder": encoder_used,
         "encoding_fps": round(avg_fps, 1),
@@ -935,7 +1015,12 @@ def evaluate_profile_skip_reason(
 
 
 def should_skip_video_smart(probe: MediaProbe, opts: VideoConversionOptions) -> str | None:
-    """Optional smart pre-skip based on target codec, resolution, and bitrate."""
+    """Optional smart pre-skip based on slow-mo FPS, target codec, resolution, and bitrate."""
+    if opts.skip_high_fps_slowmo and probe.fps >= opts.slowmo_fps_threshold:
+        return (
+            f"Skipped (high-FPS slow-mo {probe.fps:.1f}fps >= {opts.slowmo_fps_threshold:.0f}fps"
+            " — preserves Apple slow-mo metadata)"
+        )
     if not opts.skip_if_already_target_codec:
         return None
     codec_map = {"h265": {"hevc", "h265"}, "av1": {"av1"}, "h264": {"h264", "avc1"}}
@@ -944,7 +1029,9 @@ def should_skip_video_smart(probe: MediaProbe, opts: VideoConversionOptions) -> 
         return None
 
     max_h = get_video_max_height(opts)
-    short_side = min(probe.width, probe.height) if (probe.width and probe.height) else 0
+    disp_w = probe.display_width or probe.width
+    disp_h = probe.display_height or probe.height
+    short_side = min(disp_w, disp_h) if (disp_w and disp_h) else 0
     if max_h is not None and short_side > max_h:
         return None
 
@@ -954,6 +1041,39 @@ def should_skip_video_smart(probe: MediaProbe, opts: VideoConversionOptions) -> 
             return None
 
     return f"Smart skip: already {probe.codec_name} within target resolution/bitrate"
+
+
+def should_skip_bitrate_pre_download(
+    codec_name: str,
+    width: int,
+    height: int,
+    size_bytes: int,
+    duration_sec: float,
+    fps: float,
+    opts: VideoConversionOptions,
+) -> str | None:
+    """Pre-download smart skip check using asset metadata or cached probe info (avoids multi-GB downloads)."""
+    if opts.skip_high_fps_slowmo and fps >= opts.slowmo_fps_threshold:
+        return (
+            f"Pre-skipped (high-FPS slow-mo {fps:.1f}fps >= {opts.slowmo_fps_threshold:.0f}fps"
+            " — preserves Apple slow-mo metadata)"
+        )
+    if not opts.skip_if_already_target_codec or not codec_name:
+        return None
+    codec_map = {"h265": {"hevc", "h265"}, "av1": {"av1"}, "h264": {"h264", "avc1"}}
+    if codec_name.lower() not in codec_map.get(opts.target_codec, set()):
+        return None
+    max_h = get_video_max_height(opts)
+    short_side = min(width, height) if (width and height) else 0
+    if max_h is not None and short_side > max_h:
+        return None
+    if opts.skip_if_max_bitrate_mbps is not None and duration_sec > 0 and size_bytes > 0:
+        mbps = (size_bytes * 8.0) / (duration_sec * 1_000_000.0)
+        if mbps > opts.skip_if_max_bitrate_mbps:
+            return None
+    if width > 0 and height > 0:
+        return f"Pre-skipped before download: already {codec_name} within target resolution/bitrate"
+    return None
 
 
 def generate_visual_comparison(
@@ -1050,4 +1170,79 @@ def generate_visual_comparison(
         "original_size": orig_size,
         "new_size": new_size,
         "savings_pct": round(savings_pct, 2),
+    }
+
+
+def benchmark_video_sample(
+    src_path: Path,
+    profiles: list[ConversionProfile],
+    work_dir: Path,
+    orig_probe: MediaProbe | None = None,
+) -> dict[str, Any]:
+    """Extract a 10-second middle clip and benchmark up to 2 profiles with SSIM/PSNR & projected savings."""
+    caps = _ffmpeg_capabilities()
+    ffmpeg_bin = caps["ffmpeg"] or "ffmpeg"
+    op = orig_probe or probe_media(src_path)
+    clip_dur = min(10.0, op.duration_sec) if op.duration_sec > 0 else 10.0
+    start_sec = max(0.0, (op.duration_sec - clip_dur) / 2.0) if op.duration_sec > clip_dur else 0.0
+
+    sample_src = work_dir / f"sample_10s{src_path.suffix or '.mov'}"
+    clip_cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-ss",
+        f"{start_sec:.2f}",
+        "-i",
+        str(src_path),
+        "-t",
+        f"{clip_dur:.2f}",
+        "-c",
+        "copy",
+        str(sample_src),
+    ]
+    res = subprocess.run(clip_cmd, capture_output=True, text=True, timeout=45)
+    if res.returncode != 0 or not sample_src.exists() or sample_src.stat().st_size == 0:
+        sample_src = src_path
+
+    sample_probe = probe_media(sample_src)
+    sample_orig_size = sample_src.stat().st_size
+    full_orig_size = src_path.stat().st_size
+
+    results: list[dict[str, Any]] = []
+    for idx, prof in enumerate(profiles[:2]):
+        out_ext = f".{prof.video.target_container}"
+        dst_clip = work_dir / f"bench_{idx}_{prof.id}{out_ext}"
+        t0 = time.monotonic()
+        enc_meta = convert_video(sample_src, dst_clip, prof.video, probe=sample_probe)
+        elapsed = max(0.01, time.monotonic() - t0)
+        vis_dir = work_dir / f"vis_{idx}"
+        vis_dir.mkdir(parents=True, exist_ok=True)
+        vis = generate_visual_comparison(sample_src, dst_clip, "video", vis_dir, orig_probe=sample_probe)
+        ratio = (dst_clip.stat().st_size / sample_orig_size) if sample_orig_size > 0 else 1.0
+        proj_new_size = int(full_orig_size * ratio)
+        results.append(
+            {
+                "profile_id": prof.id,
+                "profile_name": prof.name,
+                "encoder": enc_meta.get("encoder", ""),
+                "encoding_fps": enc_meta.get("encoding_fps", 0.0),
+                "elapsed_sec": round(elapsed, 2),
+                "sample_orig_size": sample_orig_size,
+                "sample_new_size": dst_clip.stat().st_size,
+                "projected_new_size": proj_new_size,
+                "projected_savings_pct": round((1.0 - ratio) * 100.0, 2),
+                "ssim": vis.get("ssim"),
+                "psnr_db": vis.get("psnr_db"),
+                "before_data_url": vis.get("before_data_url", ""),
+                "after_data_url": vis.get("after_data_url", ""),
+            }
+        )
+
+    return {
+        "clip_start_sec": round(start_sec, 2),
+        "clip_duration_sec": round(sample_probe.duration_sec or clip_dur, 2),
+        "original_size": full_orig_size,
+        "hdr_format": op.hdr_format,
+        "results": results,
     }

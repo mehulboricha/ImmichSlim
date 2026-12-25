@@ -236,6 +236,97 @@ async def scan_duplicates(
             "errors": [],
         }
 
+    if match_mode == "immich_ml":
+        if progress_cb:
+            await progress_cb("Immich ML Duplicates", f"Fetching server-side ML duplicate groups from {len(users)} Immich user(s)...")
+        ml_errors: list[dict[str, str]] = []
+        groups: list[dict[str, Any]] = []
+        total_dup_files = 0
+        total_reclaimable = 0
+        scanned_items = 0
+        for inst, u in users:
+            u_srv = u.server_url or inst.server_url
+            try:
+                client = ImmichClient(u_srv, u.api_key)
+                ml_groups = await client.list_ml_duplicates()
+                for g_idx, g in enumerate(ml_groups, 1):
+                    raw_assets = g.get("assets") or []
+                    members: list[dict[str, Any]] = []
+                    for a in raw_assets:
+                        if a.get("isTrashed") or a.get("isOffline"):
+                            continue
+                        if str(a.get("visibility") or "").lower() == "locked":
+                            continue
+                        if not include_immich_external and not is_internal_asset(a):
+                            continue
+                        exif = a.get("exifInfo") or {}
+                        aid = str(a.get("id") or "")
+                        if not aid:
+                            continue
+                        fn = str(a.get("originalFileName") or f"{aid}.jpg")
+                        sz = int(exif.get("fileSizeInByte") or 0)
+                        w = int(exif.get("exifImageWidth") or 0)
+                        h = int(exif.get("exifImageHeight") or 0)
+                        mtype = "video" if str(a.get("type", "")).upper() == "VIDEO" else "photo"
+                        members.append(
+                            {
+                                "uid": f"immich:{u.id}:{aid}",
+                                "source_type": "immich",
+                                "source_key": f"immich:{u.id}",
+                                "source_id": u.id,
+                                "source_name": u.name,
+                                "source_label": f"Immich · {u.name}",
+                                "asset_id": aid,
+                                "filename": fn,
+                                "rel_path": str(a.get("originalPath") or fn),
+                                "media_type": mtype,
+                                "size_bytes": sz,
+                                "width": w,
+                                "height": h,
+                                "resolution": f"{w}x{h}" if w and h else "",
+                                "duration_sec": 0.0,
+                                "codec": "",
+                                "created_at": str(exif.get("dateTimeOriginal") or a.get("fileCreatedAt") or ""),
+                                "is_favorite": bool(a.get("isFavorite", False)),
+                                "sha1_hex": "",
+                                "thumbnail_url": f"/api/immich/thumbnail?user_id={u.id}&asset_id={aid}",
+                                "is_immich_external": not is_internal_asset(a),
+                            }
+                        )
+                    if len(members) >= 2:
+                        scanned_items += len(members)
+                        ranked = sorted(members, key=score_item_for_keep, reverse=True)
+                        rec_uid = ranked[0]["uid"]
+                        reclaim = sum(int(m.get("size_bytes") or 0) for m in ranked[1:])
+                        total_dup_files += len(ranked)
+                        total_reclaimable += reclaim
+                        groups.append(
+                            {
+                                "group_id": str(g.get("duplicateId") or f"ml-{u.id}-{g_idx}"),
+                                "match_type": "immich_ml",
+                                "match_reason": "Immich Server-Side CLIP / ML Duplicate",
+                                "similarity": 98,
+                                "scope": "same_source",
+                                "count": len(ranked),
+                                "recommended_keep_uid": rec_uid,
+                                "reclaimable_bytes": reclaim,
+                                "date_warning": "",
+                                "items": ranked,
+                            }
+                        )
+            except Exception as exc:
+                ml_errors.append({"source": u.name, "error": str(exc)})
+        return {
+            "groups": groups,
+            "group_count": len(groups),
+            "total_duplicate_files": total_dup_files,
+            "total_reclaimable_bytes": total_reclaimable,
+            "scanned_items": scanned_items,
+            "same_source_groups": len(groups),
+            "cross_source_groups": 0,
+            "errors": ml_errors,
+        }
+
     items: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     user_map: dict[str, ImmichUserConfig] = {}
